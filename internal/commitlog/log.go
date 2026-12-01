@@ -385,3 +385,6 @@ func (l *Log) Remove(segment string) error { return l.fs.Remove(l.dir + "/" + se
 
 // Segments lists the segment files in the log directory, oldest first.
 func (l *Log) Segments() ([]string, error) { return ListSegments(l.fs, l.dir) }
+
+// Dir returns the directory holding the log's segments.
+func (l *Log) Dir() string { return l.dir }
