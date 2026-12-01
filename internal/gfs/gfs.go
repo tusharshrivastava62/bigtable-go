@@ -61,6 +61,9 @@ type FS interface {
 	// sorted. A missing directory yields an empty list.
 	List(dir string) ([]string, error)
 	MkdirAll(dir string) error
+	// SyncDir makes the directory entries of dir durable. A newly created
+	// file is not guaranteed to survive a crash until its directory is synced.
+	SyncDir(dir string) error
 	// Size returns the length of a file.
 	Size(name string) (int64, error)
 }
@@ -197,6 +200,14 @@ func (l *Local) MkdirAll(dir string) error {
 		return err
 	}
 	return os.MkdirAll(p, 0o755)
+}
+
+func (l *Local) SyncDir(dir string) error {
+	p, err := l.path(dir)
+	if err != nil {
+		return err
+	}
+	return syncDir(p)
 }
 
 func (l *Local) Size(name string) (int64, error) {
