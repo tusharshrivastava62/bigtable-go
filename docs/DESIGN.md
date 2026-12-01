@@ -179,3 +179,82 @@ promises.
 **Limits.** A column delete removes every version up to a timestamp; a delete of
 a time range with a lower bound is not supported. Recovery replays the whole
 log for each tablet, which Stage 4 replaces with the sorted-segment path.
+
+## Lock service (`internal/lockservice`, Section 4, the Chubby divergence)
+
+The paper depends on Chubby for four things: at most one active master, tablet
+server discovery and death, the root tablet's bootstrap location, and schema and
+access-control data. This package offers sessions, exclusive locks, small
+(optionally ephemeral) files and watches, which is what those four jobs need.
+The rest of the system talks to the `Store` interface only.
+
+**Replacing Chubby with Raft.** `RaftNode` runs the lock service as a Raft
+group embedded in the Bigtable processes (`hashicorp/raft`) instead of a
+separate five-replica Paxos service. It was chosen over `etcd/raft` because the
+latter is only the consensus core, so transport, log storage and snapshots would
+be written by hand, and because hashicorp ships an in-memory transport that
+makes partition tests straightforward. `LocalStore` applies the same commands
+without replication, as the baseline for Stage 6.
+
+**A deterministic state machine.** Applying the same log in the same order gives
+the same state on every replica, and the machine never reads a clock. Every
+command carries a timestamp from the node that proposed it. The machine keeps a
+logical clock that is the maximum timestamp seen, and a lease runs to that clock
+plus the session's TTL. `TestReplicasAgree` applies random command sequences,
+with time sometimes stepping backwards, to two replicas and to one restored from
+a snapshot partway through, and requires identical results and identical state.
+
+**Expiry is a command.** The leader notices a lapsed lease and proposes an
+expiry, but the state machine only honors it if the logical clock has reached
+the deadline when it is applied. So a renewal committed first saves the session
+and one committed after the expiry is refused, the same way on every replica.
+
+**Leader change.** A new leader first commits a barrier, so everything the old
+leader acknowledged has been applied before it serves a read. It then continues
+the logical clock from where the old leader's stopped and commits a takeover
+that restarts every lease. Without that, the time spent electing a leader would
+count against clients that could not have renewed. Removing the takeover makes
+`TestElectionDoesNotExpireSessions` fail.
+
+**Fencing.** A lock's token is the Raft log index at which it was acquired, so
+tokens are unique and a later holder always has a larger one. A write can carry
+a `Fence`, and the state machine refuses it unless the lock is still held with
+that token. A master that was paused past its lease and has not noticed is
+refused when it tries to write (`TestFencingRefusesAZombieMaster`).
+
+**Client lease safety.** The client treats a renewal sent at time t as good
+until t + 0.9 TTL. The server stamps the renewal after it arrives, so it holds
+the session at least until t + TTL. Whenever the server could hand a lock to
+someone else, the client has already declared the session lost.
+`TestClientExpiresBeforeServer` measures this. Tablet servers and the master
+check `Session.Valid` before acting.
+
+**Reads.** A read waits for the leader to finish taking over, then confirms with
+a quorum that it is still the leader. A leader that has been cut off keeps
+believing it is the leader until its lease runs out, so without that step it
+could serve stale state; `TestCutOffLeaderDoesNotServeUnverifiedReads` fails
+without it.
+
+**Watches.** A watch delivers events under a path from the leader. A consumer
+that falls behind has its channel closed rather than slowing the state machine,
+and `ClusterClient` reconnects across leader changes and sends an `EventResync`.
+Events in the gap are not replayed, so a consumer reacts to a resync by reading
+the state again. The master will list the servers directory on a resync.
+
+**Ambiguous retries.** A command that fails with a leadership error may have
+committed. The operations tolerate a retry: `TryLock` and `KeepAlive` are
+idempotent, `Put` can be conditional on a version, and a repeated `OpenSession`
+only leaves a session that expires by itself.
+
+**What it costs.** A first measurement, with in-memory transport and storage so
+it isolates consensus from disk and network: a Put takes about 58 µs replicated
+against 0.4 µs unreplicated, a read confirmed with a quorum about 20 µs against
+0.15 µs, and a keep-alive about 54 µs, because each renewal is a log entry. This
+is the metadata write cost that the divergence adds. Stage 6 measures it with
+real storage and network.
+
+**Limits.** Each keep-alive goes through the log, which is fine for tens of
+servers and is the first thing to change at scale. Watches are served by the
+leader only. There are no access-control lists. A wall-clock jump on the leader
+cannot expire sessions, because the leader uses a clock anchored to the
+monotonic clock.
