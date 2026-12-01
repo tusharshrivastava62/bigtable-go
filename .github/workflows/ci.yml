@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: format
+        run: test -z "$(gofmt -l .)"
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -race -count=1 ./...
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: key decoder
+        run: go test ./internal/cell -run '^$' -fuzz FuzzDecodeKey -fuzztime 15s -fuzzminimizetime 0
+      - name: SSTable decoder
+        run: go test ./internal/sstable -run '^$' -fuzz FuzzOpen -fuzztime 15s -fuzzminimizetime 0
+      - name: commit log decoder
+        run: go test ./internal/commitlog -run '^$' -fuzz FuzzDecodeFrame -fuzztime 15s -fuzzminimizetime 0
