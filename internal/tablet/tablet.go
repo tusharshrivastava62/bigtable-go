@@ -1,0 +1,719 @@
+// Package tablet implements a Bigtable tablet (Section 5): a contiguous range
+// of rows of one table, the unit of distribution and load balancing. A
+// tablet's state is a memtable holding recent writes, a sequence of SSTables
+// holding older ones, and a redo point into the tablet server's commit log
+// (Section 5.3).
+//
+// Writes go to the commit log and then the memtable. Reads run on a merged view
+// of the memtable and the SSTables. Compactions (Section 5.4) move data from
+// the memtable into SSTables and keep the number of SSTables bounded.
+package tablet
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tusharshrivastava62/bigtable-go/internal/cell"
+	"github.com/tusharshrivastava62/bigtable-go/internal/commitlog"
+	"github.com/tusharshrivastava62/bigtable-go/internal/gfs"
+	"github.com/tusharshrivastava62/bigtable-go/internal/memtable"
+	"github.com/tusharshrivastava62/bigtable-go/internal/sstable"
+)
+
+const (
+	// DefaultMemtableBytes is the memtable size that triggers a minor
+	// compaction.
+	DefaultMemtableBytes = 4 << 20
+	rowLockStripes       = 256
+)
+
+var (
+	// ErrWrongTablet is returned for a row outside the tablet's range. The
+	// client library treats it as a stale location-cache entry (Section 5.1).
+	ErrWrongTablet = errors.New("tablet: row is not served by this tablet")
+	// ErrUnknownFamily is returned when a mutation names a column family that
+	// was not declared (Section 2: a family must exist before data is stored
+	// under any column key in it).
+	ErrUnknownFamily = errors.New("tablet: unknown column family")
+	// ErrEmptyMutation is returned for a mutation with no operations.
+	ErrEmptyMutation = errors.New("tablet: mutation has no operations")
+	// ErrClosed is returned after Close.
+	ErrClosed = errors.New("tablet: closed")
+)
+
+// FamilyPolicy is a column family's garbage-collection setting (Section 2):
+// keep only the last n versions of a cell, and/or only versions newer than a
+// maximum age. Zero values disable the setting. Collection happens during
+// compaction, and reads hide what would be collected.
+type FamilyPolicy struct {
+	MaxVersions int
+	MaxAge      time.Duration
+}
+
+// Options configures a tablet.
+type Options struct {
+	Table string
+	// StartRow is inclusive and EndRow exclusive; an empty EndRow means the
+	// tablet extends to the end of the table.
+	StartRow, EndRow string
+
+	FS gfs.FS
+	// Dir holds the tablet's SSTables and, by default, its manifest.
+	Dir string
+	// Store keeps the manifest. If nil, a file in Dir is used.
+	Store ManifestStore
+
+	// Log is the tablet server's commit log, shared by all of its tablets.
+	Log *commitlog.Log
+
+	// Families declares the column families and their policies. If nil, any
+	// family is accepted and none is garbage collected.
+	Families map[string]FamilyPolicy
+
+	MemtableBytes int64
+	SSTable       sstable.WriterOptions
+	// Policy chooses compactions when AutoCompact is set.
+	Policy      Policy
+	AutoCompact bool
+	// Now supplies the clock for timestamps and age-based collection.
+	Now func() time.Time
+}
+
+// Stats counts tablet activity.
+type Stats struct {
+	Mutations       atomic.Int64
+	Reads           atomic.Int64
+	MinorCompacts   atomic.Int64
+	MergeCompacts   atomic.Int64
+	MajorCompacts   atomic.Int64
+	ReplayedRecords atomic.Int64
+	// SSTable activity of files since replaced by compactions.
+	retiredBlockReads    atomic.Int64
+	retiredBloomNegative atomic.Int64
+}
+
+// sstFile is an open SSTable shared by the versions that include it and by
+// the reads in flight. It is closed when the last reference is dropped.
+type sstFile struct {
+	name string
+	r    *sstable.Reader
+	refs atomic.Int32
+	t    *Tablet
+}
+
+func (f *sstFile) unref() {
+	if f.refs.Add(-1) == 0 {
+		f.t.Stats.retiredBlockReads.Add(f.r.Stats.BlockReads.Load())
+		f.t.Stats.retiredBloomNegative.Add(f.r.Stats.BloomNegatives.Load())
+		f.r.Close()
+	}
+}
+
+// version is an immutable description of what a read consults. mem takes
+// writes; imm is a frozen memtable being written out by a compaction.
+type version struct {
+	mem  *memtable.Memtable
+	imm  *memtable.Memtable
+	ssts []*sstFile // newest first
+}
+
+// Tablet serves reads and writes for one row range.
+type Tablet struct {
+	opts  Options
+	store ManifestStore
+	Stats Stats
+
+	// barrier orders writes against memtable freezes. A write holds it shared
+	// from the commit-log append to the memtable apply; a freeze holds it
+	// exclusively. Without it a write could be logged with a sequence number
+	// below a compaction's redo point yet land in the new memtable, and a
+	// crash would lose it.
+	barrier  sync.RWMutex
+	rowLocks [rowLockStripes]sync.Mutex
+
+	mu  sync.RWMutex // guards ver
+	ver *version
+
+	compactMu sync.Mutex // serializes compactions; guards man and immRedo
+	man       Manifest
+	immRedo   uint64
+
+	lastSeq atomic.Uint64
+	lastTs  atomic.Int64
+	closed  atomic.Bool
+
+	kick chan struct{}
+	stop chan struct{}
+	wg   sync.WaitGroup
+
+	// afterAppend, if set, runs between a write's commit-log append and its
+	// memtable apply. Tests use it to hold a write in that window.
+	afterAppend func(row string)
+}
+
+// Open opens a tablet, loading its manifest and replaying the commit log from
+// its redo point into a fresh memtable (Section 5.3).
+func Open(opts Options) (*Tablet, error) {
+	if opts.Table == "" || opts.FS == nil || opts.Dir == "" || opts.Log == nil {
+		return nil, errors.New("tablet: Table, FS, Dir and Log are required")
+	}
+	if opts.MemtableBytes <= 0 {
+		opts.MemtableBytes = DefaultMemtableBytes
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Policy == nil {
+		opts.Policy = PaperPolicy{}
+	}
+	store := opts.Store
+	if store == nil {
+		store = NewFileStore(opts.FS, opts.Dir+"/MANIFEST")
+	}
+	man, ok, err := store.Load()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		man = Manifest{
+			Table: opts.Table, StartRow: []byte(opts.StartRow), EndRow: []byte(opts.EndRow),
+			NextFile: 1,
+		}
+	} else if man.Table != opts.Table || string(man.StartRow) != opts.StartRow || string(man.EndRow) != opts.EndRow {
+		return nil, fmt.Errorf("tablet: manifest is for a different tablet (%q [%q,%q))", man.Table, man.StartRow, man.EndRow)
+	}
+
+	t := &Tablet{opts: opts, store: store, man: man, kick: make(chan struct{}, 1), stop: make(chan struct{})}
+	var ssts []*sstFile
+	for _, name := range man.SSTables {
+		f, err := t.openSSTable(name)
+		if err != nil {
+			for _, o := range ssts {
+				o.unref()
+			}
+			return nil, fmt.Errorf("tablet: open %s: %w", name, err)
+		}
+		ssts = append(ssts, f)
+	}
+	mem := memtable.New()
+	t.ver = &version{mem: mem, ssts: ssts}
+	t.lastSeq.Store(man.RedoSeq)
+
+	err = commitlog.Replay(opts.FS, opts.Log.Dir(), func(r commitlog.Record) error {
+		if r.Table != opts.Table || r.Seq <= man.RedoSeq || !t.inRange(r.Row) {
+			return nil
+		}
+		if err := mem.Apply(r.Row, r.Cells); err != nil {
+			return err
+		}
+		t.noteSeq(r.Seq)
+		for _, c := range r.Cells {
+			t.noteTs(c.Key.Timestamp)
+		}
+		t.Stats.ReplayedRecords.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Close()
+		return nil, fmt.Errorf("tablet: replay: %w", err)
+	}
+	if opts.AutoCompact {
+		t.wg.Add(1)
+		go t.compactLoop()
+	}
+	return t, nil
+}
+
+func (t *Tablet) openSSTable(name string) (*sstFile, error) {
+	rf, err := t.opts.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	r, err := sstable.Open(rf)
+	if err != nil {
+		rf.Close()
+		return nil, err
+	}
+	f := &sstFile{name: name, r: r, t: t}
+	f.refs.Store(1)
+	return f, nil
+}
+
+// Close stops background work and closes the SSTables. It does not flush the
+// memtable; the commit log already holds those writes.
+func (t *Tablet) Close() error {
+	if !t.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	close(t.stop)
+	t.wg.Wait()
+	t.compactMu.Lock()
+	defer t.compactMu.Unlock()
+	t.mu.Lock()
+	v := t.ver
+	t.mu.Unlock()
+	for _, f := range v.ssts {
+		f.unref()
+	}
+	return nil
+}
+
+func (t *Tablet) inRange(row string) bool {
+	return row >= t.opts.StartRow && (t.opts.EndRow == "" || row < t.opts.EndRow)
+}
+
+// Range returns the tablet's row range.
+func (t *Tablet) Range() (table, start, end string) {
+	return t.opts.Table, t.opts.StartRow, t.opts.EndRow
+}
+
+// SSTables returns the names of the SSTables that make up the tablet, newest
+// first. The master's garbage collection treats exactly these as live
+// (Section 6, exploiting immutability).
+func (t *Tablet) SSTables() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	names := make([]string, len(t.ver.ssts))
+	for i, f := range t.ver.ssts {
+		names[i] = f.name
+	}
+	return names
+}
+
+// MemtableSize returns the approximate size of the active memtable.
+func (t *Tablet) MemtableSize() int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.ver.mem.ApproximateSize()
+}
+
+// BlockReads returns the data blocks read from SSTables since the tablet was
+// opened.
+func (t *Tablet) BlockReads() int64 {
+	n := t.Stats.retiredBlockReads.Load()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, f := range t.ver.ssts {
+		n += f.r.Stats.BlockReads.Load()
+	}
+	return n
+}
+
+// BloomNegatives returns how many SSTable lookups a Bloom filter ruled out.
+func (t *Tablet) BloomNegatives() int64 {
+	n := t.Stats.retiredBloomNegative.Load()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, f := range t.ver.ssts {
+		n += f.r.Stats.BloomNegatives.Load()
+	}
+	return n
+}
+
+func (t *Tablet) noteSeq(seq uint64) {
+	for {
+		cur := t.lastSeq.Load()
+		if seq <= cur || t.lastSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func (t *Tablet) noteTs(ts int64) {
+	for {
+		cur := t.lastTs.Load()
+		if ts <= cur || t.lastTs.CompareAndSwap(cur, ts) {
+			return
+		}
+	}
+}
+
+// nextTs returns a timestamp in microseconds that is greater than any the
+// tablet has assigned or replayed, so a delete followed by a write in the same
+// row always orders correctly even if the wall clock stalls.
+func (t *Tablet) nextTs() int64 {
+	now := t.opts.Now().UnixMicro()
+	for {
+		last := t.lastTs.Load()
+		n := now
+		if n <= last {
+			n = last + 1
+		}
+		if t.lastTs.CompareAndSwap(last, n) {
+			return n
+		}
+	}
+}
+
+func (t *Tablet) policyFor(family string) FamilyPolicy { return t.opts.Families[family] }
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+// ColumnFilter selects a column, or with AnyQualifier a whole family.
+type ColumnFilter struct {
+	Family       string
+	Qualifier    string
+	AnyQualifier bool
+}
+
+// ReadOptions limits what a read or scan returns (Section 3).
+type ReadOptions struct {
+	Columns []ColumnFilter // empty selects every column
+	// Start and End bound the version timestamps to [Start, End); End == 0
+	// means no upper bound.
+	Start, End int64
+	// MaxVersions is the number of versions returned per column, newest
+	// first. Zero means 1; AllVersions means no limit.
+	MaxVersions int
+}
+
+// AllVersions asks for every version of each column.
+const AllVersions = -1
+
+func (o ReadOptions) maxVersions() int {
+	switch {
+	case o.MaxVersions < 0:
+		return math.MaxInt
+	case o.MaxVersions == 0:
+		return 1
+	}
+	return o.MaxVersions
+}
+
+func (o ReadOptions) matchesColumn(family, qualifier string) bool {
+	if len(o.Columns) == 0 {
+		return true
+	}
+	for _, c := range o.Columns {
+		if c.Family == family && (c.AnyQualifier || c.Qualifier == qualifier) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o ReadOptions) matchesTime(ts int64) bool {
+	return ts >= o.Start && (o.End == 0 || ts < o.End)
+}
+
+func (t *Tablet) acquire() *version {
+	t.mu.RLock()
+	v := t.ver
+	for _, f := range v.ssts {
+		f.refs.Add(1)
+	}
+	t.mu.RUnlock()
+	return v
+}
+
+func (t *Tablet) release(v *version) {
+	for _, f := range v.ssts {
+		f.unref()
+	}
+}
+
+// Read returns the live cells of one row, ordered by column and then newest
+// version first (Section 2).
+func (t *Tablet) Read(row string, opts ReadOptions) ([]cell.Cell, error) {
+	if t.closed.Load() {
+		return nil, ErrClosed
+	}
+	if !t.inRange(row) {
+		return nil, ErrWrongTablet
+	}
+	t.Stats.Reads.Add(1)
+	var out []cell.Cell
+	err := t.scanKeys(cell.RowPrefix(row), cell.RowEnd(row), &row, opts, 0, func(c cell.Cell) bool {
+		out = append(out, c)
+		return true
+	})
+	return out, err
+}
+
+// Scan calls fn for each live cell in rows [startRow, endRow) that the tablet
+// serves, in key order, until fn returns false or rowLimit rows (if non-zero)
+// have been returned. An empty endRow means the end of the tablet. A scan never
+// crosses a tablet boundary; the client library continues in the next tablet.
+func (t *Tablet) Scan(startRow, endRow string, opts ReadOptions, rowLimit int64, fn func(cell.Cell) bool) error {
+	if t.closed.Load() {
+		return ErrClosed
+	}
+	if startRow < t.opts.StartRow {
+		startRow = t.opts.StartRow
+	}
+	if t.opts.EndRow != "" && (endRow == "" || endRow > t.opts.EndRow) {
+		endRow = t.opts.EndRow
+	}
+	var lo, hi []byte
+	if startRow != "" {
+		lo = cell.RowPrefix(startRow)
+	}
+	if endRow != "" {
+		hi = cell.RowPrefix(endRow)
+	}
+	t.Stats.Reads.Add(1)
+	return t.scanKeys(lo, hi, nil, opts, rowLimit, fn)
+}
+
+// scanKeys walks encoded keys in [lo, hi) over a merged view of every source.
+// If pointRow is set, SSTables whose Bloom filter rules out the row (or the
+// requested columns of it) are not consulted at all.
+func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, rowLimit int64, fn func(cell.Cell) bool) error {
+	v := t.acquire()
+	defer t.release(v)
+
+	children := []cell.Iterator{v.mem.NewIterator()}
+	if v.imm != nil {
+		children = append(children, v.imm.NewIterator())
+	}
+	for _, f := range v.ssts {
+		if pointRow != nil && !mayContain(f.r, *pointRow, opts) {
+			continue
+		}
+		children = append(children, f.r.NewIterator())
+	}
+	it := newMergeIter(children)
+
+	vis := visibility{policies: t.policyFor, now: t.opts.Now().UnixMicro()}
+	maxV := opts.maxVersions()
+	var (
+		curRow, curFam, curQual string
+		haveRow, haveCol        bool
+		colCount                int
+		rowsStarted             int64
+	)
+	for it.Seek(lo); it.Valid(); it.Next() {
+		key := it.Key()
+		if hi != nil && bytes.Compare(key, hi) >= 0 {
+			break
+		}
+		k, err := cell.DecodeKey(key)
+		if err != nil {
+			return err
+		}
+		if !vis.observe(k) {
+			continue
+		}
+		if !opts.matchesColumn(k.Family, k.Qualifier) || !opts.matchesTime(k.Timestamp) {
+			continue
+		}
+		if !haveRow || k.Row != curRow {
+			if rowLimit > 0 && rowsStarted >= rowLimit {
+				return nil
+			}
+			rowsStarted++
+			curRow, haveRow, haveCol = k.Row, true, false
+		}
+		if !haveCol || k.Family != curFam || k.Qualifier != curQual {
+			curFam, curQual, haveCol = k.Family, k.Qualifier, true
+			colCount = 0
+		}
+		if colCount >= maxV {
+			continue
+		}
+		colCount++
+		if !fn(cell.Cell{Key: k, Value: append([]byte(nil), it.Value()...)}) {
+			return nil
+		}
+	}
+	return it.Err()
+}
+
+// mayContain applies an SSTable's Bloom filter to a point read.
+func mayContain(r *sstable.Reader, row string, opts ReadOptions) bool {
+	if len(opts.Columns) == 0 {
+		return r.MayContainRow(row)
+	}
+	for _, c := range opts.Columns {
+		if c.AnyQualifier {
+			return r.MayContainRow(row)
+		}
+	}
+	for _, c := range opts.Columns {
+		if r.MayContainColumn(row, c.Family, c.Qualifier) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+func (t *Tablet) rowLock(row string) *sync.Mutex {
+	h := fnv.New32a()
+	h.Write([]byte(row))
+	return &t.rowLocks[h.Sum32()%rowLockStripes]
+}
+
+// Mutate applies a set of operations to one row atomically (Section 3: every
+// read or write of data under a single row key is atomic). It returns the
+// largest timestamp it assigned or used.
+func (t *Tablet) Mutate(row string, muts []Mutation) (int64, error) {
+	return t.modify(row, nil, func([]cell.Cell) ([]Mutation, error) { return muts, nil })
+}
+
+// ReadModifyWrite reads a row, lets fn compute mutations from what it read, and
+// applies them, all atomically with respect to other writers of the row
+// (Section 3: single-row transactions for atomic read-modify-write sequences).
+// If fn returns no mutations, nothing is written.
+func (t *Tablet) ReadModifyWrite(row string, opts ReadOptions, fn func(current []cell.Cell) ([]Mutation, error)) (int64, error) {
+	return t.modify(row, &opts, fn)
+}
+
+func (t *Tablet) modify(row string, readOpts *ReadOptions, fn func([]cell.Cell) ([]Mutation, error)) (int64, error) {
+	if t.closed.Load() {
+		return 0, ErrClosed
+	}
+	if !t.inRange(row) {
+		return 0, ErrWrongTablet
+	}
+	t.barrier.RLock()
+	defer t.barrier.RUnlock()
+	l := t.rowLock(row)
+	l.Lock()
+	defer l.Unlock()
+
+	var cur []cell.Cell
+	if readOpts != nil {
+		var err error
+		if cur, err = t.Read(row, *readOpts); err != nil {
+			return 0, err
+		}
+	}
+	muts, err := fn(cur)
+	if err != nil {
+		return 0, err
+	}
+	if readOpts != nil && len(muts) == 0 {
+		return 0, nil
+	}
+	cells, ts, err := t.resolve(row, muts)
+	if err != nil {
+		return 0, err
+	}
+	seq, err := t.opts.Log.Append(t.opts.Table, row, cells)
+	if err != nil {
+		return 0, err
+	}
+	if t.afterAppend != nil {
+		t.afterAppend(row)
+	}
+	t.mu.RLock()
+	mem := t.ver.mem
+	t.mu.RUnlock()
+	if err := mem.Apply(row, cells); err != nil {
+		return 0, err
+	}
+	t.noteSeq(seq)
+	t.Stats.Mutations.Add(1)
+	if t.opts.AutoCompact && mem.ApproximateSize() >= t.opts.MemtableBytes {
+		t.kickCompactor()
+	}
+	return ts, nil
+}
+
+// resolve turns mutations into cells with final timestamps. Timestamps are
+// fixed before the commit-log append, so replay reproduces exactly what was
+// applied.
+func (t *Tablet) resolve(row string, muts []Mutation) ([]cell.Cell, int64, error) {
+	if len(muts) == 0 {
+		return nil, 0, ErrEmptyMutation
+	}
+	var cells []cell.Cell
+	var maxTs int64
+	counters := map[[2]string]int64{}
+	stamp := func(explicit int64) int64 {
+		ts := explicit
+		if ts == 0 {
+			ts = t.nextTs()
+		} else {
+			t.noteTs(ts)
+		}
+		if ts > maxTs {
+			maxTs = ts
+		}
+		return ts
+	}
+	for _, m := range muts {
+		var c cell.Cell
+		switch m.Op {
+		case OpSet:
+			if err := t.checkFamily(m.Family); err != nil {
+				return nil, 0, err
+			}
+			c = cell.Cell{
+				Key:   cell.Key{Row: row, Family: m.Family, Qualifier: m.Qualifier, Timestamp: stamp(m.Timestamp), Kind: cell.KindPut},
+				Value: m.Value,
+			}
+		case OpDeleteColumn:
+			if err := t.checkFamily(m.Family); err != nil {
+				return nil, 0, err
+			}
+			c.Key = cell.Key{Row: row, Family: m.Family, Qualifier: m.Qualifier, Timestamp: stamp(m.Timestamp), Kind: cell.KindDeleteColumn}
+		case OpDeleteFamily:
+			if err := t.checkFamily(m.Family); err != nil {
+				return nil, 0, err
+			}
+			c.Key = cell.Key{Row: row, Family: m.Family, Timestamp: stamp(m.Timestamp), Kind: cell.KindDeleteFamily}
+		case OpDeleteRow:
+			c.Key = cell.Key{Row: row, Timestamp: stamp(m.Timestamp), Kind: cell.KindDeleteRow}
+		case OpIncrement:
+			if err := t.checkFamily(m.Family); err != nil {
+				return nil, 0, err
+			}
+			id := [2]string{m.Family, m.Qualifier}
+			base, seen := counters[id]
+			if !seen {
+				got, err := t.Read(row, ReadOptions{Columns: []ColumnFilter{{Family: m.Family, Qualifier: m.Qualifier}}})
+				if err != nil {
+					return nil, 0, err
+				}
+				if len(got) > 0 {
+					if base, err = DecodeCounter(got[0].Value); err != nil {
+						return nil, 0, err
+					}
+				}
+			}
+			next := base + m.Delta
+			counters[id] = next
+			c = cell.Cell{
+				Key:   cell.Key{Row: row, Family: m.Family, Qualifier: m.Qualifier, Timestamp: stamp(0), Kind: cell.KindPut},
+				Value: EncodeCounter(next),
+			}
+		default:
+			return nil, 0, fmt.Errorf("tablet: unknown mutation op %d", m.Op)
+		}
+		if err := c.Key.Validate(); err != nil {
+			return nil, 0, err
+		}
+		cells = append(cells, c)
+	}
+	return cells, maxTs, nil
+}
+
+func (t *Tablet) checkFamily(family string) error {
+	if t.opts.Families == nil {
+		return nil
+	}
+	if _, ok := t.opts.Families[family]; !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownFamily, family)
+	}
+	return nil
+}
+
+func (t *Tablet) kickCompactor() {
+	select {
+	case t.kick <- struct{}{}:
+	default:
+	}
+}

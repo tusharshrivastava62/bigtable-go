@@ -105,3 +105,77 @@ unknown.
 (table, row, sequence number), so a recovering server finds its tablet's
 mutations contiguous instead of scanning every other tablet's records. Stage 4
 wires it into tablet recovery.
+
+## Tablet (`internal/tablet`, Section 5)
+
+A tablet owns a row range of one table and holds a memtable, a list of
+SSTables and a redo point into the server's commit log.
+
+**Write path.** A mutation takes a striped row lock, resolves its operations to
+cells with final timestamps, appends them to the commit log, and applies them
+to the memtable. Timestamps are fixed before the log append so replay
+reproduces exactly what was applied. The row lock is held across both steps; if
+it were not, two writers to the same row could be logged in one order and
+applied in the other, and replay would then disagree with what readers saw.
+
+**Write barrier.** A memtable freeze must not happen between a write's log
+append and its memtable apply. Writes hold a read lock from append to apply and
+a flush takes the write lock to freeze. Without it: write A is logged with
+sequence 1 and stalls, write B is logged with sequence 2 and completes, a flush
+sets the redo point to 2, and A then lands in the new memtable. After a crash,
+replay starts after sequence 2 and A is gone. `TestWriteBarrierProtectsRedoPoint`
+reproduces exactly this; it fails if the barrier is removed.
+
+**Timestamps.** Tablet-assigned timestamps are microseconds and strictly
+increase, seeded from the highest timestamp replayed, so a delete followed by a
+write in the same row always orders correctly even if the wall clock stalls or
+steps back. Within one mutation they follow operation order: "delete the
+column, then set it" leaves the value visible.
+
+**Read path.** A read is a merge of the memtable, any memtable being flushed
+and the SSTables, newest source first, with duplicate keys resolved to the
+newest. For a point read the SSTable's Bloom filter is consulted first and the
+file is left out of the merge if it rules the row (or column) out.
+
+**Deletion semantics.** One state machine (`visibility.go`) decides what is live
+and is shared by reads and compactions, so they cannot disagree. Keys arrive in
+encoded order, so every deletion that could hide a cell at timestamp t has been
+seen before the cell. A row, family or column delete hides everything at or
+below its timestamp. Garbage-collection policies (keep n versions, keep
+versions younger than an age) are applied in the same place, so a read never
+shows a version a compaction would drop.
+
+**Compactions.** Minor, merging and major are one function over a run of
+SSTables, with the memtable optionally included and deletions optionally
+dropped. A compaction builds the new SSTable aside, saves the manifest, and
+only then swaps the in-memory version, so a crash leaves either the old
+SSTables plus the log or the new one. A merging compaction that includes the
+memtable must start at the newest SSTable; otherwise the memtable's data would
+be ordered below SSTables that are older than it. Replaced SSTables stay on disk
+for the master's mark-and-sweep (Section 6, exploiting immutability); readers
+hold reference counts so a file is closed only after its last reader finishes.
+
+**Major compaction and old timestamps.** A deletion hides data by timestamp, not
+by file age. Once a major compaction drops the deletion entry, a client write
+with an explicit timestamp at or below it becomes visible. Tablet-assigned
+timestamps always increase, so only clients that supply old timestamps can see
+this. It is recorded in a test so the behavior is deliberate.
+
+**Pluggable policy.** What to compact and when is a `Policy` interface. The
+default `PaperPolicy` follows Section 5.4: minor compaction when the memtable
+fills, merging when SSTables accumulate, major on an interval. Stage 6 plugs in
+other policies to compare write and read amplification.
+
+**Manifest.** The SSTable list and redo point are saved to a checksummed file,
+replaced atomically. The METADATA table holds the same information in Stage 3,
+behind the same `ManifestStore` interface.
+
+**Increment and read-modify-write.** An increment reads the committed value
+under the row lock and writes the sum, so concurrent increments never lose an
+update. `ReadModifyWrite` runs a caller's function on the row's current cells
+under the same lock. Both rest on single-row atomicity, which is all Bigtable
+promises.
+
+**Limits.** A column delete removes every version up to a timestamp; a delete of
+a time range with a lower bound is not supported. Recovery replays the whole
+log for each tablet, which Stage 4 replaces with the sorted-segment path.
