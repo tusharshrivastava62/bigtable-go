@@ -219,3 +219,7 @@ func syncDir(dir string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// Root returns the directory this file system is rooted at. Tests use it to
+// damage files directly.
+func (l *Local) Root() string { return l.root }

@@ -207,3 +207,38 @@ func Compare(a, b Key) int {
 func SameColumn(a, b Key) bool {
 	return a.Row == b.Row && a.Family == b.Family && a.Qualifier == b.Qualifier
 }
+
+// RowPrefix returns the encoded prefix shared by every key in row.
+func RowPrefix(row string) []byte {
+	return appendField(nil, row)
+}
+
+// RowEnd returns the smallest encoded key greater than every key in row, so
+// [RowPrefix(row), RowEnd(row)) spans exactly that row.
+func RowEnd(row string) []byte {
+	p := RowPrefix(row)
+	p[len(p)-1] = termByte + 1
+	return p
+}
+
+// SplitRow splits an encoded key into its encoded row prefix and the rest.
+// It reports false if b does not begin with a complete encoded row.
+func SplitRow(b []byte) (rowEnc, rest []byte, ok bool) {
+	for i := 0; i < len(b); i++ {
+		if b[i] != escByte {
+			continue
+		}
+		if i+1 >= len(b) {
+			return nil, nil, false
+		}
+		switch b[i+1] {
+		case termByte:
+			return b[:i+2], b[i+2:], true
+		case escZero:
+			i++
+		default:
+			return nil, nil, false
+		}
+	}
+	return nil, nil, false
+}

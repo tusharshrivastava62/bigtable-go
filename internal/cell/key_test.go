@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"bytes"
 	"math"
 	"math/rand"
 	"sort"
@@ -137,4 +138,33 @@ func FuzzDecodeKey(f *testing.F) {
 			t.Fatalf("decode/encode mismatch for %x", b)
 		}
 	})
+}
+
+func TestRowPrefixAndEnd(t *testing.T) {
+	k := Key{Row: "ab", Family: "f", Qualifier: "q", Timestamp: 1, Kind: KindPut}.Encode()
+	if !bytes.HasPrefix(k, RowPrefix("ab")) {
+		t.Error("key must start with its row prefix")
+	}
+	if bytes.Compare(k, RowEnd("ab")) >= 0 {
+		t.Error("key must sort before RowEnd of its row")
+	}
+	// A longer row that extends "ab" must fall outside [prefix, end).
+	other := Key{Row: "ab\x00", Family: "f", Qualifier: "q", Timestamp: 1, Kind: KindPut}.Encode()
+	if bytes.Compare(other, RowEnd("ab")) < 0 {
+		t.Error("row \"ab\\x00\" must sort after RowEnd(\"ab\")")
+	}
+}
+
+func TestSplitRow(t *testing.T) {
+	k := Key{Row: "a\x00b", Family: "f", Qualifier: "q", Timestamp: 1, Kind: KindPut}
+	enc := k.Encode()
+	rowEnc, rest, ok := SplitRow(enc)
+	if !ok || !bytes.Equal(rowEnc, RowPrefix("a\x00b")) || len(rest) != len(enc)-len(rowEnc) {
+		t.Errorf("SplitRow = %x, %x, %v", rowEnc, rest, ok)
+	}
+	for _, bad := range [][]byte{nil, {'a'}, {'a', 0x00}, {'a', 0x00, 0x07}} {
+		if _, _, ok := SplitRow(bad); ok {
+			t.Errorf("SplitRow(%x) should fail", bad)
+		}
+	}
 }
