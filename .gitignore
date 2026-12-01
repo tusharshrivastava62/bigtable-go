@@ -1,0 +1,13 @@
+# build output
+/bin/
+*.test
+*.out
+
+# local data directories used by tests and the demo cluster
+/data/
+/tmp/
+
+# editor and OS files
+.idea/
+.vscode/
+.DS_Store
