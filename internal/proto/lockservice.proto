@@ -1,0 +1,108 @@
+// Wire protocol for the lock service (Section 4), so that master and tablet
+// server processes can reach the Raft nodes that implement it.
+//
+// Errors carry a google.rpc.ErrorInfo detail whose reason names the condition
+// (NOT_LEADER, SESSION_EXPIRED, VERSION_MISMATCH, FENCED, NOT_FOUND,
+// NOT_HOLDER, INVALID_PATH, TOO_LARGE, CLOSED). For NOT_LEADER the metadata
+// "leader" holds the leader's Raft address when known.
+syntax = "proto3";
+
+package bigtable.v1;
+
+option go_package = "github.com/tusharshrivastava62/bigtable-go/internal/proto;bigtablepb";
+
+message OpenSessionRequest {
+  int64 ttl_nanos = 1;
+}
+message OpenSessionResponse {
+  uint64 session = 1;
+}
+
+message SessionRequest {
+  uint64 session = 1;
+}
+message Empty {}
+
+message PutRequest {
+  string path = 1;
+  bytes data = 2;
+  bool ephemeral = 3;
+  uint64 session = 4;
+  bool must_not_exist = 5;
+  uint64 if_version = 6;
+  string fence_path = 7;
+  uint64 fence_token = 8;
+}
+message PutResponse {
+  uint64 version = 1;
+}
+
+message GetRequest {
+  string path = 1;
+}
+message GetResponse {
+  string path = 1;
+  bytes data = 2;
+  uint64 version = 3;
+  uint64 owner = 4;
+  uint64 mod_index = 5;
+}
+
+message DeleteRequest {
+  string path = 1;
+  uint64 if_version = 2;
+  string fence_path = 3;
+  uint64 fence_token = 4;
+}
+
+message ListRequest {
+  string dir = 1;
+}
+message ListResponse {
+  repeated string names = 1;
+}
+
+message TryLockRequest {
+  string path = 1;
+  uint64 session = 2;
+}
+message TryLockResponse {
+  bool acquired = 1;
+  uint64 token = 2;
+  uint64 holder = 3;
+}
+
+message UnlockRequest {
+  string path = 1;
+  uint64 session = 2;
+}
+
+message CheckLockRequest {
+  string path = 1;
+  uint64 token = 2;
+}
+
+message WatchRequest {
+  string path = 1;
+}
+message WatchEvent {
+  int32 type = 1;
+  string path = 2;
+  uint64 version = 3;
+  uint64 token = 4;
+  uint64 index = 5;
+}
+
+service LockService {
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+  rpc KeepAlive(SessionRequest) returns (Empty);
+  rpc CloseSession(SessionRequest) returns (Empty);
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (Empty);
+  rpc List(ListRequest) returns (ListResponse);
+  rpc TryLock(TryLockRequest) returns (TryLockResponse);
+  rpc Unlock(UnlockRequest) returns (Empty);
+  rpc CheckLock(CheckLockRequest) returns (Empty);
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+}

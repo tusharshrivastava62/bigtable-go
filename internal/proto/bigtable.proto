@@ -36,11 +36,14 @@ message TimeRange {
   int64 end_micros = 2;
 }
 
-// ColumnFilter restricts a read or scan to one column family, optionally one
-// qualifier within it. An empty qualifier selects the whole family.
+// ColumnFilter restricts a read or scan to one column, or to every column of a
+// family. With any_qualifier unset it names exactly one column, and an empty
+// qualifier is a real column (Figure 1's "contents:"). With any_qualifier set it
+// selects the whole family and qualifier is ignored.
 message ColumnFilter {
   string family = 1;
   string qualifier = 2;
+  bool any_qualifier = 3;
 }
 
 // ReadOptions limits what a read or scan returns (Section 3: clients can limit
@@ -65,19 +68,23 @@ message SetCell {
   bytes value = 4;
 }
 
-// DeleteColumn removes versions of one column. With a zero time_range it
-// removes every version.
+// The three deletions hide every version at or below timestamp_micros; zero
+// means now. A later write to the same cells (with a larger timestamp) is
+// visible again.
 message DeleteColumn {
   string family = 1;
   string qualifier = 2;
-  TimeRange time_range = 3;
+  int64 timestamp_micros = 3;
 }
 
 message DeleteFamily {
   string family = 1;
+  int64 timestamp_micros = 2;
 }
 
-message DeleteRow {}
+message DeleteRow {
+  int64 timestamp_micros = 1;
+}
 
 // Increment treats a cell as an 8-byte big-endian integer counter and adds
 // delta to it (Section 3: cells can be used as integer counters).
@@ -164,8 +171,26 @@ message CommitLogPointer {
 // SSTables that make up the tablet and its redo points (Section 5.3).
 message TabletMetadata {
   TabletRange range = 1;
+  // SSTables newest first, as paths in the shared file system.
   repeated string sstables = 2;
   repeated CommitLogPointer redo_points = 3;
+  // The number the next SSTable written for this tablet will get.
+  uint64 next_file = 4;
+}
+
+// TableSchema is a table's declaration of column families. It lives in the lock
+// service, as the paper keeps schema information in Chubby (Section 4).
+message TableSchema {
+  repeated ColumnFamilySpec families = 1;
+}
+
+// ServerInfo is what a tablet server publishes in the lock service when it
+// registers (Section 5.2).
+message ServerInfo {
+  string address = 1;
+  // Directory of the server's commit log, so that another server can recover
+  // its tablets if it dies (Section 6).
+  string log_dir = 2;
 }
 
 // TabletAssign is sent by the master to a tablet server to load a tablet
