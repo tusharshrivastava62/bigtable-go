@@ -492,7 +492,7 @@ func (s *Server) unassign(ctx context.Context, r *pb.TabletRange) (*pb.TabletMet
 	}
 	d := metadata.Descriptor{
 		Table: r.Table, Start: r.StartRow, End: r.EndRow,
-		SSTables: m.SSTables, RedoSeq: m.RedoSeq, NextFile: m.NextFile,
+		SSTables: m.SSTables, Redo: m.Redo, NextFile: m.NextFile,
 	}
 	return d.Proto(), nil
 }
@@ -532,7 +532,7 @@ func (m *metaStore) Load() (tablet.Manifest, bool, error) {
 	}
 	return tablet.Manifest{
 		Table: m.table, StartRow: []byte(m.start), EndRow: []byte(m.end),
-		SSTables: d.SSTables, RedoSeq: d.RedoSeq, NextFile: next,
+		SSTables: d.SSTables, Redo: d.Redo, NextFile: next,
 	}, true, nil
 }
 
@@ -541,7 +541,7 @@ func (m *metaStore) Save(man tablet.Manifest) error {
 	defer cancel()
 	d := metadata.Descriptor{
 		Table: m.table, Start: m.start, End: m.end,
-		SSTables: man.SSTables, RedoSeq: man.RedoSeq, NextFile: man.NextFile,
+		SSTables: man.SSTables, Redo: man.Redo, NextFile: man.NextFile,
 	}
 	_, err := m.c.Mutate(ctx, metadata.MetadataTable, m.key(), []tablet.Mutation{
 		tablet.Set(metadata.FamilyTablet, metadata.QualMeta, d.EncodeMeta()),

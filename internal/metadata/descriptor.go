@@ -3,6 +3,7 @@ package metadata
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"google.golang.org/protobuf/proto"
 
@@ -17,8 +18,10 @@ type Descriptor struct {
 	Start, End string // End == "" means the end of the table
 	Server     string // empty if unassigned
 	SSTables   []string
-	RedoSeq    uint64
-	NextFile   uint64
+	// Redo lists the commit logs that may hold data for the tablet not yet in
+	// an SSTable, with the sequence number up to which each is flushed.
+	Redo     map[string]uint64
+	NextFile uint64
 }
 
 // Key returns the descriptor's METADATA row key.
@@ -26,12 +29,20 @@ func (d Descriptor) Key() string { return RowKey(d.Table, d.End) }
 
 // Proto converts the tablet description to its wire form.
 func (d Descriptor) Proto() *pb.TabletMetadata {
-	return &pb.TabletMetadata{
-		Range:      &pb.TabletRange{Table: d.Table, StartRow: d.Start, EndRow: d.End},
-		Sstables:   d.SSTables,
-		RedoPoints: []*pb.CommitLogPointer{{RedoSequence: d.RedoSeq}},
-		NextFile:   d.NextFile,
+	m := &pb.TabletMetadata{
+		Range:    &pb.TabletRange{Table: d.Table, StartRow: d.Start, EndRow: d.End},
+		Sstables: d.SSTables,
+		NextFile: d.NextFile,
 	}
+	logs := make([]string, 0, len(d.Redo))
+	for dir := range d.Redo {
+		logs = append(logs, dir)
+	}
+	sort.Strings(logs)
+	for _, dir := range logs {
+		m.RedoPoints = append(m.RedoPoints, &pb.CommitLogPointer{LogFile: dir, RedoSequence: d.Redo[dir]})
+	}
+	return m
 }
 
 // EncodeMeta serializes the tablet description stored in the tablet:meta cell.
@@ -50,7 +61,10 @@ func FromProto(m *pb.TabletMetadata) Descriptor {
 		d.Table, d.Start, d.End = r.Table, r.StartRow, r.EndRow
 	}
 	if len(m.GetRedoPoints()) > 0 {
-		d.RedoSeq = m.RedoPoints[0].RedoSequence
+		d.Redo = make(map[string]uint64, len(m.RedoPoints))
+		for _, p := range m.RedoPoints {
+			d.Redo[p.LogFile] = p.RedoSequence
+		}
 	}
 	return d
 }

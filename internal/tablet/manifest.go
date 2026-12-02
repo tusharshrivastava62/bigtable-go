@@ -21,11 +21,16 @@ type Manifest struct {
 	StartRow []byte   `json:"start_row"`
 	EndRow   []byte   `json:"end_row"`
 	SSTables []string `json:"sstables"` // newest first, relative to the FS root
-	// RedoSeq is the highest commit-log sequence number whose effects for this
-	// tablet are fully contained in SSTables. Replay skips records at or below
-	// it.
-	RedoSeq  uint64 `json:"redo_seq"`
-	NextFile uint64 `json:"next_file"`
+	// Redo has one entry for every commit log that may hold data for this
+	// tablet that is not yet in an SSTable, keyed by the log's directory. The
+	// value is the highest sequence number in that log whose effects for this
+	// tablet are fully contained in SSTables; replay skips records at or below
+	// it. Sequence numbers belong to a log, so a number from one server's log
+	// means nothing in another's. A tablet that moves or recovers from a crash
+	// replays every log listed here (Section 5.3: the METADATA table holds a set
+	// of redo points).
+	Redo     map[string]uint64 `json:"redo,omitempty"`
+	NextFile uint64            `json:"next_file"`
 }
 
 // ManifestStore persists a tablet's Manifest.

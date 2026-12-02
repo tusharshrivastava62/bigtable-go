@@ -128,7 +128,7 @@ func TestLookupKeyFindsContainingTablet(t *testing.T) {
 }
 
 func TestParseRowChecksConsistency(t *testing.T) {
-	d := Descriptor{Table: "t", Start: "a", End: "m", Server: "s1:1", SSTables: []string{"x.sst", "y.sst"}, RedoSeq: 9, NextFile: 4}
+	d := Descriptor{Table: "t", Start: "a", End: "m", Server: "s1:1", SSTables: []string{"x.sst", "y.sst"}, Redo: map[string]uint64{"logs/a": 9, "logs/b": 0}, NextFile: 4}
 	row := Row{Key: d.Key(), Columns: map[string][]byte{
 		Column(FamilyTablet, QualMeta): d.EncodeMeta(), Column(FamilyLoc, QualServer): []byte("s1:1"),
 	}}

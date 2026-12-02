@@ -1,6 +1,7 @@
 package tablet
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 
@@ -206,8 +207,14 @@ func (t *Tablet) compact(lo, hi int, includeMem, dropDeletes bool) error {
 	for _, f := range base.ssts[hi:] {
 		next.SSTables = append(next.SSTables, f.name)
 	}
+	next.Redo = copyRedo(t.man.Redo)
 	if imm != nil {
-		next.RedoSeq = t.immRedo
+		// The memtable is now in an SSTable, so every log it drew on has been
+		// flushed up to the point it was read.
+		next.Redo[t.opts.Log.Dir()] = t.immRedo
+		for dir, seq := range t.recovered {
+			next.Redo[dir] = seq
+		}
 	}
 	if err := t.store.Save(next); err != nil {
 		if entries > 0 {
@@ -216,6 +223,9 @@ func (t *Tablet) compact(lo, hi int, includeMem, dropDeletes bool) error {
 		return err
 	}
 	t.man = next
+	if imm != nil {
+		t.recovered = map[string]uint64{}
+	}
 
 	var added *sstFile
 	if entries > 0 {
@@ -255,7 +265,20 @@ func (t *Tablet) writeCompacted(name string, it cell.Iterator, dropDeletes bool)
 		}
 		return 0, err
 	}
-	for it.Seek(nil); it.Valid(); it.Next() {
+	// An SSTable inherited from the tablet this one was split from holds rows
+	// outside this tablet's range; they belong to the sibling and must not be
+	// copied.
+	var lo, hi []byte
+	if t.opts.StartRow != "" {
+		lo = cell.RowPrefix(t.opts.StartRow)
+	}
+	if t.opts.EndRow != "" {
+		hi = cell.RowPrefix(t.opts.EndRow)
+	}
+	for it.Seek(lo); it.Valid(); it.Next() {
+		if hi != nil && bytes.Compare(it.Key(), hi) >= 0 {
+			break
+		}
 		k, err := cell.DecodeKey(it.Key())
 		if err != nil {
 			return fail(err)

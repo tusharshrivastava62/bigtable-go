@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -140,9 +142,13 @@ type Tablet struct {
 	mu  sync.RWMutex // guards ver
 	ver *version
 
-	compactMu sync.Mutex // serializes compactions; guards man and immRedo
+	compactMu sync.Mutex // serializes compactions; guards man, immRedo and recovered
 	man       Manifest
 	immRedo   uint64
+	// recovered holds, for each other server's log replayed at Open, the highest
+	// sequence number applied. They become redo points when the memtable that
+	// holds the recovered data is flushed.
+	recovered map[string]uint64
 
 	lastSeq atomic.Uint64
 	lastTs  atomic.Int64
@@ -189,7 +195,12 @@ func Open(opts Options) (*Tablet, error) {
 		return nil, fmt.Errorf("tablet: manifest is for a different tablet (%q [%q,%q))", man.Table, man.StartRow, man.EndRow)
 	}
 
-	t := &Tablet{opts: opts, store: store, man: man, kick: make(chan struct{}, 1), stop: make(chan struct{})}
+	own := opts.Log.Dir()
+	if man.Redo == nil {
+		man.Redo = map[string]uint64{}
+	}
+	t := &Tablet{opts: opts, store: store, man: man, kick: make(chan struct{}, 1), stop: make(chan struct{}),
+		recovered: map[string]uint64{}}
 	var ssts []*sstFile
 	for _, name := range man.SSTables {
 		f, err := t.openSSTable(name)
@@ -203,25 +214,62 @@ func Open(opts Options) (*Tablet, error) {
 	}
 	mem := memtable.New()
 	t.ver = &version{mem: mem, ssts: ssts}
-	t.lastSeq.Store(man.RedoSeq)
+	t.lastSeq.Store(man.Redo[own])
 
-	err = commitlog.Replay(opts.FS, opts.Log.Dir(), func(r commitlog.Record) error {
-		if r.Table != opts.Table || r.Seq <= man.RedoSeq || !t.inRange(r.Row) {
+	// Replay every log the manifest lists, other servers' logs first and this
+	// server's last. A tablet that has just moved here, or whose server died,
+	// has unflushed data in the previous owner's log.
+	var dirs []string
+	for d := range man.Redo {
+		if d != own {
+			dirs = append(dirs, d)
+		}
+	}
+	sort.Strings(dirs)
+	dirs = append(dirs, own)
+	for _, dir := range dirs {
+		dir, after := dir, man.Redo[dir]
+		err = commitlog.Replay(opts.FS, dir, func(r commitlog.Record) error {
+			if r.Table != opts.Table || r.Seq <= after || !t.inRange(r.Row) {
+				return nil
+			}
+			if err := mem.Apply(r.Row, r.Cells); err != nil {
+				return err
+			}
+			if dir == own {
+				t.noteSeq(r.Seq)
+			} else if r.Seq > t.recovered[dir] {
+				t.recovered[dir] = r.Seq
+			}
+			for _, c := range r.Cells {
+				t.noteTs(c.Key.Timestamp)
+			}
+			t.Stats.ReplayedRecords.Add(1)
 			return nil
+		})
+		if err != nil {
+			t.Close()
+			return nil, fmt.Errorf("tablet: replay %s: %w", dir, err)
 		}
-		if err := mem.Apply(r.Row, r.Cells); err != nil {
-			return err
+	}
+
+	// Record this server's log before serving, so that if this server dies the
+	// next owner knows to look in it. A tablet that has never run here has no
+	// entry; one that has keeps its redo point.
+	if _, ok := man.Redo[own]; !ok {
+		t.compactMu.Lock()
+		next := t.man
+		next.Redo = copyRedo(t.man.Redo)
+		next.Redo[own] = 0
+		err := store.Save(next)
+		if err == nil {
+			t.man = next
 		}
-		t.noteSeq(r.Seq)
-		for _, c := range r.Cells {
-			t.noteTs(c.Key.Timestamp)
+		t.compactMu.Unlock()
+		if err != nil {
+			t.Close()
+			return nil, fmt.Errorf("tablet: recording the commit log in the manifest: %w", err)
 		}
-		t.Stats.ReplayedRecords.Add(1)
-		return nil
-	})
-	if err != nil {
-		t.Close()
-		return nil, fmt.Errorf("tablet: replay: %w", err)
 	}
 	if opts.AutoCompact {
 		t.wg.Add(1)
@@ -293,7 +341,76 @@ func (t *Tablet) Manifest() Manifest {
 	defer t.compactMu.Unlock()
 	m := t.man
 	m.SSTables = append([]string(nil), m.SSTables...)
+	m.Redo = copyRedo(m.Redo)
 	return m
+}
+
+func copyRedo(r map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(r)+1)
+	for k, v := range r {
+		out[k] = v
+	}
+	return out
+}
+
+// OwnedBytes returns the size of the SSTables that live in this tablet's own
+// directory. SSTables inherited from a tablet it was split from are not counted,
+// so a fresh child is not mistaken for a large tablet and split again before it
+// has written anything of its own.
+func (t *Tablet) OwnedBytes() int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var n int64
+	for _, f := range t.ver.ssts {
+		if strings.HasPrefix(f.name, t.opts.Dir+"/") {
+			n += f.r.Size()
+		}
+	}
+	return n
+}
+
+// HasInheritedSSTables reports whether the tablet still reads SSTables written
+// by the tablet it was split from. A major compaction rewrites them into its own
+// directory, restricted to its own rows.
+func (t *Tablet) HasInheritedSSTables() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, f := range t.ver.ssts {
+		if !strings.HasPrefix(f.name, t.opts.Dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// SplitPoint suggests a row at which to split the tablet in two, so that the
+// first half is [start, row) and the second [row, end). It samples the SSTables'
+// block indexes and picks the median row, so it works from what is already
+// flushed; the caller should flush the memtable first. ok is false if the
+// tablet has too little data to divide.
+func (t *Tablet) SplitPoint() (row string, ok bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	seen := map[string]bool{}
+	var rows []string
+	for _, f := range t.ver.ssts {
+		for _, k := range f.r.BlockLastKeys() {
+			key, err := cell.DecodeKey(k)
+			if err != nil {
+				continue
+			}
+			r := key.Row
+			if r > t.opts.StartRow && (t.opts.EndRow == "" || r < t.opts.EndRow) && !seen[r] {
+				seen[r] = true
+				rows = append(rows, r)
+			}
+		}
+	}
+	if len(rows) < 2 {
+		return "", false
+	}
+	sort.Strings(rows)
+	return rows[len(rows)/2], true
 }
 
 // MemtableSize returns the approximate size of the active memtable.

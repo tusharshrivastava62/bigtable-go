@@ -871,7 +871,7 @@ func TestManifestRoundTripAndCorruption(t *testing.T) {
 	if _, ok, err := s.Load(); ok || err != nil {
 		t.Fatalf("empty store: ok=%v err=%v", ok, err)
 	}
-	in := Manifest{Table: "t", StartRow: []byte("a\xff"), EndRow: []byte("z"), SSTables: []string{"x", "y"}, RedoSeq: 7, NextFile: 3}
+	in := Manifest{Table: "t", StartRow: []byte("a\xff"), EndRow: []byte("z"), SSTables: []string{"x", "y"}, Redo: map[string]uint64{"logs/a": 7}, NextFile: 3}
 	if err := s.Save(in); err != nil {
 		t.Fatal(err)
 	}
