@@ -11,3 +11,6 @@
 .idea/
 .vscode/
 .DS_Store
+
+# binaries built from cmd/
+/bigtable

@@ -432,3 +432,60 @@ filtered to the tablet, one tablet at a time. Stage 4 replaces it with the sorte
 segmented path of Section 6. Commit logs are never deleted. A manifest's list of
 logs only grows. METADATA tablets other than the root are assigned and recovered
 but not split. A split briefly blocks writes to the tablet.
+
+## Recovery (`commitlog`, `master`, `cmd/bigtable`; Section 6)
+
+**Why the log is sorted.** A server keeps one commit log for all its tablets, so a
+tablet's mutations are mixed with every other tablet's. When the server dies its
+tablets go to different servers, each of which needs only its own mutations. If
+each read the whole log, it would be read once per tablet. So the master divides
+the dead server's log into its segments and has the surviving servers sort them in
+parallel by (table, row, sequence number), spreading the segments round-robin so
+the work is shared the same way every time. A recovering tablet then finds its
+mutations contiguous.
+
+**An index makes that useful.** Each sorted segment has an index file with one entry
+per frame: where it is and the first and last (table, row) in it. A tablet reads
+only the frames that can hold its rows. In a test with 20,000 records in one large
+segment, a 10-row range touched 2 of 79 frames. Records are then merged across the
+log's segments by (table, row, sequence), which also drops the duplicate that a
+writer switch can leave in two segments. The index is written last and renamed into
+place, so a sorted segment that has one is complete. A marker file lists the
+segments that have been sorted, and a log is read through its sorted copies only if
+the marker covers every segment that exists. If sorting fails or an index is
+damaged, the tablet reads the whole log, which is slower and still correct.
+
+**Sort only what is needed.** A log is sorted only if some tablet that lists it has
+a redo point below the log's last sequence number. A server that stopped cleanly
+flushed everything, so nothing is sorted and no recovery is recorded.
+
+**Where the time goes.** The master keeps a record of every recovery: when it
+noticed the server was gone, how long the sort took, how long the tablet took to
+open and how much of that was replay, and how many records it replayed. The
+tablet reports how it came up in its assignment reply. Stage 7's recovery
+breakdown comes from these.
+
+**Retention.** A record is needed until every tablet whose manifest lists its log has
+flushed past it, so the lowest redo point among those tablets says how much of a
+log is dead weight. A live server is asked to delete its closed segments below that
+point, using a record of each closed segment's highest sequence number; the segments
+being written are never touched. A dead server's log is deleted whole once every
+tablet has flushed past all of it, and not before. Tablets forget a log from their
+manifest at their next flush once it is gone, so the list does not grow for ever.
+Deleting a log early is the worst failure here, since it silently loses
+acknowledged data; the trimming test deletes all segments if the redo point is
+ignored and loses 80 of 300 rows.
+
+**Real processes.** `cmd/bigtable` runs the lock service, the master or a tablet
+server as its own process, each printing a line with its address when it is
+serving. The end-to-end tests build it and run a cluster of real processes with
+writers going, then `kill -9` a tablet server. In five runs the dead server's
+tablet took writes again 1.0 to 1.45 seconds after the kill, with a 1 second lease,
+so most of that is the time to notice. Killing the server that holds the root tablet
+recovers in about the same time. Each run checks that every write acknowledged
+before the kill (around 7,000) is present afterwards.
+
+**Limits.** The master sorts a dead server's log before assigning its tablets, so
+assignment waits for the sort; the paper overlaps them. The lock service in the
+process tests is a single node, which loses its state if it stops. Recovery reads a
+dead server's log through the shared directory, which stands in for GFS.
