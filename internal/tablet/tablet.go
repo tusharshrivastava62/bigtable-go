@@ -286,6 +286,16 @@ func (t *Tablet) SSTables() []string {
 	return names
 }
 
+// Manifest returns a copy of the tablet's persistent description: its SSTables
+// and redo point.
+func (t *Tablet) Manifest() Manifest {
+	t.compactMu.Lock()
+	defer t.compactMu.Unlock()
+	m := t.man
+	m.SSTables = append([]string(nil), m.SSTables...)
+	return m
+}
+
 // MemtableSize returns the approximate size of the active memtable.
 func (t *Tablet) MemtableSize() int64 {
 	t.mu.RLock()
