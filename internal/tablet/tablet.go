@@ -145,6 +145,7 @@ type Tablet struct {
 	compactMu sync.Mutex // serializes compactions; guards man, immRedo and recovered
 	man       Manifest
 	immRedo   uint64
+	openStats OpenStats
 	// recovered holds, for each other server's log replayed at Open, the highest
 	// sequence number applied. They become redo points when the memtable that
 	// holds the recovered data is flushed.
@@ -163,9 +164,22 @@ type Tablet struct {
 	afterAppend func(row string)
 }
 
+// OpenStats describes how a tablet came up.
+type OpenStats struct {
+	Duration       time.Duration // the whole Open
+	ReplayDuration time.Duration // time spent replaying commit logs
+	Replayed       int64         // records applied
+	OtherLogs      bool          // some came from another server's log
+	SortedLogs     bool          // and that log was read through its sorted segments
+}
+
+// OpenStats returns how the tablet was opened.
+func (t *Tablet) OpenStats() OpenStats { return t.openStats }
+
 // Open opens a tablet, loading its manifest and replaying the commit log from
 // its redo point into a fresh memtable (Section 5.3).
 func Open(opts Options) (*Tablet, error) {
+	openStart := time.Now()
 	if opts.Table == "" || opts.FS == nil || opts.Dir == "" || opts.Log == nil {
 		return nil, errors.New("tablet: Table, FS, Dir and Log are required")
 	}
@@ -236,12 +250,10 @@ func Open(opts Options) (*Tablet, error) {
 	}
 	sort.Strings(dirs)
 	dirs = append(dirs, own)
+	replayStart := time.Now()
 	for _, dir := range dirs {
 		dir, after := dir, man.Redo[dir]
-		err = commitlog.Replay(opts.FS, dir, func(r commitlog.Record) error {
-			if r.Table != opts.Table || r.Seq <= after || !t.inRange(r.Row) {
-				return nil
-			}
+		apply := func(r commitlog.Record) error {
 			if err := mem.Apply(r.Row, r.Cells); err != nil {
 				return err
 			}
@@ -254,13 +266,34 @@ func Open(opts Options) (*Tablet, error) {
 				t.noteTs(c.Key.Timestamp)
 			}
 			t.Stats.ReplayedRecords.Add(1)
+			t.openStats.Replayed++
+			if dir != own {
+				t.openStats.OtherLogs = true
+			}
 			return nil
-		})
+		}
+		if dir == own {
+			err = commitlog.Replay(opts.FS, dir, func(r commitlog.Record) error {
+				if r.Table != opts.Table || r.Seq <= after || !t.inRange(r.Row) {
+					return nil
+				}
+				return apply(r)
+			})
+		} else {
+			// Another server's log: if it has been sorted, read only the part
+			// that holds this tablet's rows (Section 6).
+			var sorted bool
+			sorted, err = commitlog.ReplayRange(opts.FS, dir, opts.Table, opts.StartRow, opts.EndRow, after, apply)
+			if sorted {
+				t.openStats.SortedLogs = true
+			}
+		}
 		if err != nil {
 			t.Close()
 			return nil, fmt.Errorf("tablet: replay %s: %w", dir, err)
 		}
 	}
+	t.openStats.ReplayDuration = time.Since(replayStart)
 
 	if recordOwn {
 		t.compactMu.Lock()
@@ -275,6 +308,7 @@ func Open(opts Options) (*Tablet, error) {
 		t.wg.Add(1)
 		go t.compactLoop()
 	}
+	t.openStats.Duration = time.Since(openStart)
 	return t, nil
 }
 

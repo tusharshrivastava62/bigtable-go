@@ -93,6 +93,8 @@ type Server struct {
 	// Test hooks; see export_test.go.
 	hookBeforeMutate func(row string)
 	hookBeforeClose  func()
+	// Stats counts work the server did on the master's behalf.
+	sortedSegments atomic.Int64
 	// hookAfterSplitCommit runs after a split is committed in METADATA and before
 	// the server loads the children.
 	hookAfterSplitCommit func()
@@ -396,6 +398,13 @@ func (s *Server) Tablets() []TabletInfo {
 	})
 	return out
 }
+
+// SortedSegments returns how many commit log segments the server has sorted for
+// the master.
+func (s *Server) SortedSegments() int64 { return s.sortedSegments.Load() }
+
+// Log returns the server's commit log, for tests and tools.
+func (s *Server) Log() *commitlog.Log { return s.log }
 
 // Tablet returns the tablet that serves row, for tests and tools.
 func (s *Server) Tablet(table, row string) *tablet.Tablet {
@@ -744,7 +753,49 @@ func (r *rpc) TabletAssign(ctx context.Context, req *pb.TabletAssignRequest) (*p
 	if err := r.s.assign(ctx, rg); err != nil {
 		return nil, wire.ToStatus(err)
 	}
-	return &pb.TabletAssignResponse{}, nil
+	resp := &pb.TabletAssignResponse{}
+	if st := r.s.find(rg.Table, rg.StartRow); st != nil {
+		os := st.t.OpenStats()
+		resp.ReplayedRecords = os.Replayed
+		resp.ReplayMicros = os.ReplayDuration.Microseconds()
+		resp.OpenMicros = os.Duration.Microseconds()
+		resp.ReadOtherLogs = os.OtherLogs
+		resp.UsedSortedLogs = os.SortedLogs
+	}
+	return resp, nil
+}
+
+// SortLogSegment sorts one segment of a dead server's commit log for the master
+// (Section 6). Many servers do this at once, each taking a share of the segments.
+func (r *rpc) SortLogSegment(ctx context.Context, req *pb.SortLogSegmentRequest) (*pb.SortLogSegmentResponse, error) {
+	if err := r.s.checkMaster(ctx, req.MasterToken); err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	if err := r.s.ok(); err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	n, err := commitlog.SortSegment(r.s.cfg.FS, req.Src, req.Dst)
+	if err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	r.s.sortedSegments.Add(1)
+	return &pb.SortLogSegmentResponse{Records: int64(n)}, nil
+}
+
+// TrimLog deletes closed segments of this server's own commit log that every
+// tablet has flushed past.
+func (r *rpc) TrimLog(ctx context.Context, req *pb.TrimLogRequest) (*pb.TrimLogResponse, error) {
+	if err := r.s.checkMaster(ctx, req.MasterToken); err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	if err := r.s.ok(); err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	removed, err := r.s.log.TrimTo(req.MinSeq)
+	if err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	return &pb.TrimLogResponse{Removed: removed}, nil
 }
 
 func (r *rpc) TabletUnassign(ctx context.Context, req *pb.TabletUnassignRequest) (*pb.TabletUnassignResponse, error) {

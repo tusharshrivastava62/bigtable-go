@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tusharshrivastava62/bigtable-go/internal/cell"
+	"github.com/tusharshrivastava62/bigtable-go/internal/commitlog"
 	"github.com/tusharshrivastava62/bigtable-go/internal/memtable"
 	"github.com/tusharshrivastava62/bigtable-go/internal/sstable"
 )
@@ -214,6 +215,16 @@ func (t *Tablet) compact(lo, hi int, includeMem, dropDeletes bool) error {
 		next.Redo[t.opts.Log.Dir()] = t.immRedo
 		for dir, seq := range t.recovered {
 			next.Redo[dir] = seq
+		}
+		// A log that has been deleted holds nothing; forget it so the list does
+		// not grow for ever.
+		for dir := range next.Redo {
+			if dir == t.opts.Log.Dir() {
+				continue
+			}
+			if segs, err := commitlog.ListSegments(t.opts.FS, dir); err == nil && len(segs) == 0 {
+				delete(next.Redo, dir)
+			}
 		}
 	}
 	if err := t.store.Save(next); err != nil {

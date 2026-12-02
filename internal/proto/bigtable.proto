@@ -211,7 +211,40 @@ message TabletAssignRequest {
   uint64 master_token = 2;
 }
 
-message TabletAssignResponse {}
+message TabletAssignResponse {
+  // How the tablet came up, for the master's recovery report (Section 6).
+  int64 replayed_records = 1;
+  int64 replay_micros = 2;
+  int64 open_micros = 3;
+  // The tablet had unflushed data in another server's log.
+  bool read_other_logs = 4;
+  // ...and that log had been sorted, so only the tablet's slice was read.
+  bool used_sorted_logs = 5;
+}
+
+// SortLogSegment asks a server to sort one segment of a dead server's commit log
+// by (table, row, sequence number), writing the result and an index to dst. The
+// master spreads the segments of a log over the live servers so they are sorted
+// in parallel (Section 6, commit-log implementation).
+message SortLogSegmentRequest {
+  string src = 1;
+  string dst = 2;
+  uint64 master_token = 3;
+}
+message SortLogSegmentResponse {
+  int64 records = 1;
+}
+
+// TrimLog asks a server to delete the closed segments of its own commit log in
+// which every record is at or below min_seq: the lowest redo point of any tablet
+// that still needs the log.
+message TrimLogRequest {
+  uint64 min_seq = 1;
+  uint64 master_token = 2;
+}
+message TrimLogResponse {
+  repeated string removed = 1;
+}
 
 // TabletUnassign asks a tablet server to stop serving a tablet. Before it
 // unloads, the server performs a minor compaction, stops serving, and performs
@@ -242,6 +275,8 @@ service TabletServer {
   rpc TabletAssign(TabletAssignRequest) returns (TabletAssignResponse);
   rpc TabletUnassign(TabletUnassignRequest) returns (TabletUnassignResponse);
   rpc ListTablets(ListTabletsRequest) returns (ListTabletsResponse);
+  rpc SortLogSegment(SortLogSegmentRequest) returns (SortLogSegmentResponse);
+  rpc TrimLog(TrimLogRequest) returns (TrimLogResponse);
 }
 
 // ---------------------------------------------------------------------------

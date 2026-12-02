@@ -374,6 +374,12 @@ func openAllSorted(fs gfs.FS, dir string) ([]*SortedSegment, bool) {
 	return segs, true
 }
 
+// IsSorted reports whether every segment of the log in dir has been sorted.
+func IsSorted(fs gfs.FS, dir string) bool {
+	_, ok := openAllSorted(fs, dir)
+	return ok
+}
+
 // ReplayRange calls fn for each distinct record of table, for rows in
 // [start, end) (an empty end means no upper bound), with a sequence number above
 // after, in the log directory dir. It reports whether it read the log's sorted
