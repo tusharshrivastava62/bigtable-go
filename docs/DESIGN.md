@@ -258,3 +258,88 @@ servers and is the first thing to change at scale. Watches are served by the
 leader only. There are no access-control lists. A wall-clock jump on the leader
 cannot expire sessions, because the leader uses a clock anchored to the
 monotonic clock.
+
+## Serving path (`internal/metadata`, `tabletserver`, `client`, `cluster`; Sections 5.1 to 5.3)
+
+**METADATA and the three-level hierarchy.** A client finds a row's tablet
+without asking the master. The lock service holds the root tablet's address; the
+root tablet holds the locations of the METADATA tablets; each METADATA tablet
+holds the locations of a set of user tablets. A row of METADATA describes one
+tablet, and its key encodes the tablet's table and end row. To find the tablet
+that serves row r of table T, scan METADATA from the key for (T, r + `\x00`)
+and take the first row: the smallest end row above r. An unbounded tablet sorts
+after every bounded one of its table, so a single seek always has an answer.
+
+Keys begin with a class byte so that every descriptor of a METADATA tablet sorts
+before every descriptor of a user tablet. The root tablet's range is therefore
+["", `\x02`): it holds exactly the METADATA tablets' descriptors, is small, and
+never needs to split, which is what the paper requires of it.
+
+**Lookups and the cache.** A cold lookup costs three round trips (lock service,
+root tablet, METADATA tablet) and prefetches several neighbouring descriptors,
+so a client working through a range rarely returns to METADATA. A stale location
+is found out only when a request to it fails. The client then evicts the entry
+and looks again, walking down from whichever level went stale. A METADATA read
+that comes back empty means the answer is in the next METADATA tablet, and the
+lookup continues there.
+
+**The root's location comes from the lock service only.** The root tablet's own
+descriptor row also has a server column, but it is ignored. Updating that row
+means finding the root tablet, so if it were trusted, a stale value could never
+be corrected: the lookup would keep chasing it. This was found by a test that
+moves the root tablet.
+
+**Where manifests live.** A tablet's SSTable list and redo point are stored in its
+METADATA row, as in the paper, behind the `ManifestStore` interface Stage 2
+introduced. The root tablet's own manifest cannot be stored in itself, so it is a
+file in the shared file system. This is the one tablet that does not follow the
+paper.
+
+**Tablet server registration.** A server opens a lock service session, creates a
+file named for itself in the servers directory (an ephemeral file, so it vanishes
+with the session) and takes an exclusive lock on it (Section 5.2). The file holds
+the server's address and its commit log directory, which is what another server
+needs to recover its tablets. Before serving any request the server checks its
+client-side lease, which ends before the lock service's own, and if the session is
+lost it stops serving and drops its tablets.
+
+**Assignment and migration.** Assigning a tablet is idempotent. Unassigning one
+follows Section 6, speeding up tablet recovery: compact the memtable while still
+serving, stop serving, compact again, so the next server needs no commit log. A
+request that is already inside a tablet when it is unassigned must finish before
+that second compaction, or it could be applied after it, acknowledged, and then
+lost when the tablet closes, because the write would exist only in the old
+server's log. Each tablet has a gate for this. A random stress test did not catch
+removing the gate, since the window is nanoseconds wide, so
+`TestUnassignWaitsForRequestsInsideTheTablet` holds a request inside the tablet
+with a hook and checks that unassign waits.
+
+**Clean shutdown has an order.** Flushing a tablet writes its manifest to METADATA,
+and the METADATA tablets may be on the same server. A stopping server therefore
+keeps serving while it drains: ordinary tablets first, then METADATA tablets, the
+root last. A whole cluster flushes every server's ordinary tablets before any
+server stops, because once a server holding a METADATA tablet is gone, the
+others cannot record their manifests.
+
+**What the client retries.** A failure that proves the request did not run (the
+server does not serve that tablet) is always retried after relocating. A failure
+that leaves it unknown whether the request ran (the connection dropped, the
+attempt timed out) is retried only when repeating is harmless. Counter increments
+are the exception: they are reported as `ErrMaybeApplied` rather than risk being
+applied twice. Stage 5 adds request IDs so even those can be retried safely.
+
+**Scans.** A scan streams rows from one tablet at a time and moves to the next
+tablet at its boundary. Rows are delivered whole. If a server fails partway, the
+scan resumes after the last row it delivered completely, so no row arrives twice
+or in two pieces.
+
+**Static assignment.** Until the master exists, `cluster` bootstraps METADATA,
+creates tables and places tablets. It follows the same sequence the master will:
+write a tablet's description to METADATA, ask a server to load it, then record
+the server. The root tablet's rows are written straight to its server, because
+nothing can locate the root until its location is published.
+
+**Limits.** A tablet moved after a server crash is not recovered from the dead
+server's commit log; that is Stage 4. Tablets are assigned by the harness, not
+detected and reassigned. Tablet splits are Stage 3c. Table schemas are read from
+the lock service once and cached.
