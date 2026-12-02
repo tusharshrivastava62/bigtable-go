@@ -49,6 +49,8 @@ var (
 	ErrTooLarge = errors.New("lockservice: file too large")
 	// ErrClosed is returned after Close.
 	ErrClosed = errors.New("lockservice: closed")
+	// ErrUnavailable is returned when a replica cannot be reached.
+	ErrUnavailable = errors.New("lockservice: unavailable")
 )
 
 // NotLeaderError reports which node is the leader, if the node knows.

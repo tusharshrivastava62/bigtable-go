@@ -131,6 +131,22 @@ func (s *Session) Close(ctx context.Context) error {
 	return err
 }
 
+// Abandon stops renewing the session without telling the server, as a crashed
+// process would. The server expires it when the lease runs out. For tests and
+// fault injection.
+func (s *Session) Abandon() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
+	close(s.stop)
+	s.wg.Wait()
+	s.lose()
+}
+
 // PutEphemeral writes a file that disappears with the session.
 func (s *Session) PutEphemeral(ctx context.Context, path string, data []byte) (uint64, error) {
 	return s.store.Put(ctx, path, data, PutOptions{Ephemeral: true, Session: s.id})
