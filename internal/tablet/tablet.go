@@ -176,7 +176,7 @@ func Open(opts Options) (*Tablet, error) {
 		opts.Now = time.Now
 	}
 	if opts.Policy == nil {
-		opts.Policy = PaperPolicy{}
+		opts.Policy = PaperPolicy{MemtableBytes: opts.MemtableBytes}
 	}
 	store := opts.Store
 	if store == nil {
@@ -196,8 +196,17 @@ func Open(opts Options) (*Tablet, error) {
 	}
 
 	own := opts.Log.Dir()
-	if man.Redo == nil {
-		man.Redo = map[string]uint64{}
+	man.Redo = copyRedo(man.Redo)
+	// Record this server's log in the manifest before serving, so that if this
+	// server dies the next owner knows to look in it. A tablet that has run here
+	// before keeps its redo point. One that has not has no data in this log: what
+	// the log holds for the tablet's table predates the tablet being here (a table
+	// of the same name that was deleted, say), so the redo point starts at the end
+	// of the log. This is settled before anything is replayed.
+	recordOwn := false
+	if _, ok := man.Redo[own]; !ok {
+		man.Redo[own] = opts.Log.LastSeq()
+		recordOwn = true
 	}
 	t := &Tablet{opts: opts, store: store, man: man, kick: make(chan struct{}, 1), stop: make(chan struct{}),
 		recovered: map[string]uint64{}}
@@ -253,18 +262,9 @@ func Open(opts Options) (*Tablet, error) {
 		}
 	}
 
-	// Record this server's log before serving, so that if this server dies the
-	// next owner knows to look in it. A tablet that has never run here has no
-	// entry; one that has keeps its redo point.
-	if _, ok := man.Redo[own]; !ok {
+	if recordOwn {
 		t.compactMu.Lock()
-		next := t.man
-		next.Redo = copyRedo(t.man.Redo)
-		next.Redo[own] = 0
-		err := store.Save(next)
-		if err == nil {
-			t.man = next
-		}
+		err := store.Save(t.man)
 		t.compactMu.Unlock()
 		if err != nil {
 			t.Close()

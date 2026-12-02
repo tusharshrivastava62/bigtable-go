@@ -314,3 +314,46 @@ func TestSplitPoint(t *testing.T) {
 		t.Errorf("split point %q (%v) outside (r0100, r0200)", row, ok)
 	}
 }
+
+// A table that was deleted and created again with the same name must not get the
+// old table's data back from the commit log.
+func TestNewTabletDoesNotReplayAnEarlierTabletsRecords(t *testing.T) {
+	fs, _ := gfs.NewLocal(t.TempDir())
+	clock := &fakeClock{}
+	clock.ns.Store(int64(1_000_000) * int64(1e9))
+	log, _ := commitlog.Open(fs, "logs/A", commitlog.Options{})
+	defer log.Close()
+	open := func(dir string) *Tablet {
+		tb, err := Open(Options{Table: "webtable", FS: fs, Dir: dir, Store: NewFileStore(fs, dir+"/MANIFEST"),
+			Log: log, Families: testFamilies(), Now: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tb
+	}
+	old := open("tablets/old")
+	for i := 0; i < 20; i++ {
+		old.Mutate(fmt.Sprintf("r%02d", i), []Mutation{SetAt("f", "q", 1, []byte("old"))})
+	}
+	old.Close() // never flushed: the data is only in the log
+
+	fresh := open("tablets/fresh") // the same table name, a new tablet, a new manifest
+	defer fresh.Close()
+	if n := fresh.Stats.ReplayedRecords.Load(); n != 0 {
+		t.Errorf("replayed %d records written before this tablet existed", n)
+	}
+	if cs, _ := fresh.Read("r05", all); len(cs) != 0 {
+		t.Errorf("the deleted table's data came back: %s", dump(cs))
+	}
+	// Its own writes are still recovered after a restart.
+	fresh.Mutate("new", []Mutation{SetAt("f", "q", 1, []byte("mine"))})
+	fresh.Close()
+	again := open("tablets/fresh")
+	defer again.Close()
+	if cs, _ := again.Read("new", all); len(cs) != 1 {
+		t.Errorf("the new tablet's own write was lost: %s", dump(cs))
+	}
+	if cs, _ := again.Read("r05", all); len(cs) != 0 {
+		t.Errorf("old data appeared after a restart: %s", dump(cs))
+	}
+}
