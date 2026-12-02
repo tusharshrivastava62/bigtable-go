@@ -85,6 +85,10 @@ type Stats struct {
 	SplitsReported  atomic.Int64
 	TabletsCreated  atomic.Int64
 	TabletsAssigned atomic.Int64
+	// LogsSorted counts dead servers' logs the master had sorted.
+	LogsSorted         atomic.Int64
+	LogSegmentsTrimmed atomic.Int64
+	LogsRemoved        atomic.Int64
 }
 
 type tabletKey struct{ table, end string }
@@ -134,6 +138,13 @@ type Master struct {
 	opMu    sync.Mutex
 	servers map[string]*serverState
 	tablets map[tabletKey]*tabletState
+	// deadAt records when the master noticed each server was gone; maxSeqs caches
+	// the length of dead servers' logs, which no longer change.
+	deadAt  map[string]time.Time
+	maxSeqs map[string]uint64
+
+	recMu    sync.Mutex
+	recovery []RecoveryEvent
 }
 
 // New creates a master. Call Start to run it.
@@ -162,6 +173,7 @@ func New(cfg Config) (*Master, error) {
 	return &Master{
 		cfg: cfg, activeCh: make(chan struct{}), stop: make(chan struct{}), scanNow: make(chan struct{}, 1),
 		conns: map[string]*grpc.ClientConn{}, servers: map[string]*serverState{}, tablets: map[tabletKey]*tabletState{},
+		deadAt: map[string]time.Time{}, maxSeqs: map[string]uint64{},
 	}, nil
 }
 
@@ -433,6 +445,7 @@ func (m *Master) refreshServers(ctx context.Context) (changed bool, err error) {
 			continue
 		}
 		m.Stats.ServersLost.Add(1)
+		m.deadAt[id] = time.Now()
 		changed = true
 		for _, t := range m.tablets {
 			if t.server == id {
@@ -694,15 +707,19 @@ func (m *Master) leastLoaded(exclude map[string]bool) *serverState {
 // ---- assignment -----------------------------------------------------------------
 
 func (m *Master) assignRPC(ctx context.Context, s *serverState, d metadata.Descriptor) error {
+	_, err := m.assignRPCStats(ctx, s, d)
+	return err
+}
+
+func (m *Master) assignRPCStats(ctx context.Context, s *serverState, d metadata.Descriptor) (*pb.TabletAssignResponse, error) {
 	tc, err := m.admin(s.addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m.Stats.Assigns.Add(1)
-	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	actx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	_, err = tc.TabletAssign(actx, &pb.TabletAssignRequest{Tablet: d.Proto(), MasterToken: m.token.Load()})
-	return err
+	return tc.TabletAssign(actx, &pb.TabletAssignRequest{Tablet: d.Proto(), MasterToken: m.token.Load()})
 }
 
 // assignUnassigned gives every unassigned tablet a server. METADATA tablets go
@@ -730,6 +747,17 @@ func (m *Master) assignUnassigned(ctx context.Context) error {
 		if err := m.guard(); err != nil && m.active.Load() {
 			return err
 		}
+		// If the tablet has unflushed data in a dead server's log, have that log
+		// sorted first so the tablet reads only its own slice of it.
+		var sortTime time.Duration
+		dead := m.deadLogsToRecover(t.desc.Redo)
+		for _, dir := range dead {
+			d, err := m.ensureSorted(ctx, dir)
+			sortTime += d
+			if err != nil && firstErr == nil {
+				firstErr = err // the tablet will read the whole log instead
+			}
+		}
 		tried := map[string]bool{}
 		for {
 			s := m.leastLoaded(tried)
@@ -740,17 +768,33 @@ func (m *Master) assignUnassigned(ctx context.Context) error {
 				break
 			}
 			tried[s.id] = true
-			if err := m.assignRPC(ctx, s, t.desc); err != nil {
+			assignStart := time.Now()
+			resp, err := m.assignRPCStats(ctx, s, t.desc)
+			if err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
 				continue
+			}
+			var ev *RecoveryEvent
+			if resp.ReadOtherLogs && len(dead) > 0 {
+				ev = &RecoveryEvent{
+					Table: t.desc.Table, Start: t.desc.Start, End: t.desc.End,
+					DeadServer: logOwner(dead[0]), DetectedAt: m.deadAt[logOwner(dead[0])],
+					SortDuration: sortTime, AssignDuration: time.Since(assignStart),
+					ReplayDuration: time.Duration(resp.ReplayMicros) * time.Microsecond,
+					Replayed:       resp.ReplayedRecords, UsedSortedLogs: resp.UsedSortedLogs,
+				}
 			}
 			if err := m.recordLocation(ctx, t.desc, s.addr); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
 				// The server has the tablet; remember that, and retry the write later.
+			}
+			if ev != nil {
+				ev.CompletedAt = time.Now()
+				m.recordRecovery(*ev)
 			}
 			t.server = s.id
 			m.Stats.TabletsAssigned.Add(1)

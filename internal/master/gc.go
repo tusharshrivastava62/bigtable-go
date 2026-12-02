@@ -35,6 +35,7 @@ func (m *Master) gcLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		m.CollectGarbage(ctx)
+		m.TrimLogs(ctx)
 	}
 }
 
