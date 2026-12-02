@@ -26,7 +26,10 @@ const (
 	RootPath   = "/bigtable/root"
 	ServersDir = "/bigtable/servers"
 	TablesDir  = "/bigtable/tables"
-	MasterPath = "/bigtable/master"
+	// MasterPath is the lock that makes a master the active one. MasterInfoPath
+	// is an ephemeral file holding the active master's address.
+	MasterPath     = "/bigtable/master"
+	MasterInfoPath = "/bigtable/master-info"
 
 	// A METADATA row holds a tablet's description in one column and its
 	// assigned server in another, so that updating one never disturbs the

@@ -25,12 +25,15 @@ const (
 	ReasonNotCounter    = "NOT_COUNTER"
 	ReasonEmpty         = "EMPTY_MUTATION"
 	ReasonNotServing    = "NOT_SERVING"
+	ReasonStaleMaster   = "STALE_MASTER"
 )
 
 var (
 	// ErrNotServing is returned by a server that has lost its lease or is
 	// shutting down.
 	ErrNotServing = errors.New("tablet server is not serving")
+	// ErrStaleMaster is returned to a master that is no longer the master.
+	ErrStaleMaster = errors.New("request from a master that has been replaced")
 )
 
 var table = []struct {
@@ -44,6 +47,7 @@ var table = []struct {
 	{tablet.ErrEmptyMutation, codes.InvalidArgument, ReasonEmpty},
 	{ErrNotServing, codes.Unavailable, ReasonNotServing},
 	{tablet.ErrClosed, codes.Unavailable, ReasonNotServing},
+	{ErrStaleMaster, codes.FailedPrecondition, ReasonStaleMaster},
 }
 
 // ToStatus converts a server-side error into a gRPC status carrying a reason.

@@ -447,6 +447,27 @@ func TestRootTabletLocationComesFromTheLockService(t *testing.T) {
 	}
 }
 
+// After a split the descriptor that now describes the right child still records
+// the parent's start until it is tidied. One lookup returning both children must
+// not let the stale start evict the left child from the cache.
+func TestImpliedStartAfterASplit(t *testing.T) {
+	w := newWorld(t, 20)
+	// Split the tablet ["row0050","row0060") at row0055 by adding only the left
+	// child's row. The existing row still says its start is row0050.
+	w.sim.put(Descriptor{Table: "webtable", Start: "row0050", End: "row0055", Server: "left:1"})
+	left, err := w.loc.Locate(bg(), "webtable", "row0052")
+	if err != nil || left.Server != "left:1" || left.End != "row0055" {
+		t.Fatalf("left child: %+v %v", left, err)
+	}
+	right, err := w.loc.Locate(bg(), "webtable", "row0057")
+	if err != nil || right.Start != "row0055" || right.End != "row0060" {
+		t.Fatalf("right child: %+v %v (its start is implied by the left child's end)", right, err)
+	}
+	if again, _ := w.loc.Locate(bg(), "webtable", "row0052"); again.Server != "left:1" {
+		t.Errorf("the left child was evicted by the right child's stale start: %+v", again)
+	}
+}
+
 func TestUnknownTable(t *testing.T) {
 	w := newWorld(t, 20)
 	if _, err := w.loc.Locate(bg(), "nosuchtable", "x"); !errors.Is(err, ErrNoSuchTable) {

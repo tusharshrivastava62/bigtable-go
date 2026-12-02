@@ -33,6 +33,7 @@ const (
 	TabletServer_ScanRange_FullMethodName      = "/bigtable.v1.TabletServer/ScanRange"
 	TabletServer_TabletAssign_FullMethodName   = "/bigtable.v1.TabletServer/TabletAssign"
 	TabletServer_TabletUnassign_FullMethodName = "/bigtable.v1.TabletServer/TabletUnassign"
+	TabletServer_ListTablets_FullMethodName    = "/bigtable.v1.TabletServer/ListTablets"
 )
 
 // TabletServerClient is the client API for TabletServer service.
@@ -45,6 +46,7 @@ type TabletServerClient interface {
 	// Master-to-server control (Section 5.2).
 	TabletAssign(ctx context.Context, in *TabletAssignRequest, opts ...grpc.CallOption) (*TabletAssignResponse, error)
 	TabletUnassign(ctx context.Context, in *TabletUnassignRequest, opts ...grpc.CallOption) (*TabletUnassignResponse, error)
+	ListTablets(ctx context.Context, in *ListTabletsRequest, opts ...grpc.CallOption) (*ListTabletsResponse, error)
 }
 
 type tabletServerClient struct {
@@ -114,6 +116,16 @@ func (c *tabletServerClient) TabletUnassign(ctx context.Context, in *TabletUnass
 	return out, nil
 }
 
+func (c *tabletServerClient) ListTablets(ctx context.Context, in *ListTabletsRequest, opts ...grpc.CallOption) (*ListTabletsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListTabletsResponse)
+	err := c.cc.Invoke(ctx, TabletServer_ListTablets_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TabletServerServer is the server API for TabletServer service.
 // All implementations must embed UnimplementedTabletServerServer
 // for forward compatibility.
@@ -124,6 +136,7 @@ type TabletServerServer interface {
 	// Master-to-server control (Section 5.2).
 	TabletAssign(context.Context, *TabletAssignRequest) (*TabletAssignResponse, error)
 	TabletUnassign(context.Context, *TabletUnassignRequest) (*TabletUnassignResponse, error)
+	ListTablets(context.Context, *ListTabletsRequest) (*ListTabletsResponse, error)
 	mustEmbedUnimplementedTabletServerServer()
 }
 
@@ -148,6 +161,9 @@ func (UnimplementedTabletServerServer) TabletAssign(context.Context, *TabletAssi
 }
 func (UnimplementedTabletServerServer) TabletUnassign(context.Context, *TabletUnassignRequest) (*TabletUnassignResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method TabletUnassign not implemented")
+}
+func (UnimplementedTabletServerServer) ListTablets(context.Context, *ListTabletsRequest) (*ListTabletsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListTablets not implemented")
 }
 func (UnimplementedTabletServerServer) mustEmbedUnimplementedTabletServerServer() {}
 func (UnimplementedTabletServerServer) testEmbeddedByValue()                      {}
@@ -253,6 +269,24 @@ func _TabletServer_TabletUnassign_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TabletServer_ListTablets_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListTabletsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TabletServerServer).ListTablets(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TabletServer_ListTablets_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TabletServerServer).ListTablets(ctx, req.(*ListTabletsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TabletServer_ServiceDesc is the grpc.ServiceDesc for TabletServer service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -275,6 +309,10 @@ var TabletServer_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "TabletUnassign",
 			Handler:    _TabletServer_TabletUnassign_Handler,
+		},
+		{
+			MethodName: "ListTablets",
+			Handler:    _TabletServer_ListTablets_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

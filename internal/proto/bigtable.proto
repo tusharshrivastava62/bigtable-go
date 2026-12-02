@@ -139,6 +139,13 @@ message ScanRangeRequest {
   ReadOptions options = 4;
   // Maximum number of rows to return; 0 means no limit.
   int64 row_limit = 5;
+  // A scan normally must lie within one tablet: if [start_row, end_row) extends
+  // past the end of the tablet that serves start_row, the server answers
+  // FAILED_PRECONDITION, because the client's idea of the tablet's range is out
+  // of date (it has been split) and answering with only the first part would look
+  // like a complete result. With clamp_to_tablet set the server instead returns
+  // what the tablet holds and stops at its end; METADATA lookups use that.
+  bool clamp_to_tablet = 6;
 }
 
 // ScanRangeResponse carries a batch of cells in row order. Batching amortizes
@@ -197,6 +204,11 @@ message ServerInfo {
 // (Section 5.2).
 message TabletAssignRequest {
   TabletMetadata tablet = 1;
+  // The fencing token of the master that sent the request: the lock service's
+  // token for the master lock. A server checks it against the lock service and
+  // refuses a master that has since been replaced, so a master that was paused
+  // and has not noticed cannot assign tablets (Section 4). Zero means unchecked.
+  uint64 master_token = 2;
 }
 
 message TabletAssignResponse {}
@@ -207,10 +219,18 @@ message TabletAssignResponse {}
 // (Section 6, speeding up tablet recovery).
 message TabletUnassignRequest {
   TabletRange range = 1;
+  uint64 master_token = 2;
 }
 
 message TabletUnassignResponse {
   TabletMetadata tablet = 1;
+}
+
+// ListTablets reports what a server is serving. A new master asks every live
+// server this when it starts (Section 5.2).
+message ListTabletsRequest {}
+message ListTabletsResponse {
+  repeated TabletRange tablets = 1;
 }
 
 service TabletServer {
@@ -221,6 +241,7 @@ service TabletServer {
   // Master-to-server control (Section 5.2).
   rpc TabletAssign(TabletAssignRequest) returns (TabletAssignResponse);
   rpc TabletUnassign(TabletUnassignRequest) returns (TabletUnassignResponse);
+  rpc ListTablets(ListTabletsRequest) returns (ListTabletsResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +260,8 @@ message ColumnFamilySpec {
 message CreateTableRequest {
   string table = 1;
   repeated ColumnFamilySpec families = 2;
+  // Rows at which to split the table into tablets to begin with.
+  repeated string split_rows = 3;
 }
 
 message CreateTableResponse {}

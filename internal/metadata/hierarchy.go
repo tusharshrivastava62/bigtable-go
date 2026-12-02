@@ -189,7 +189,7 @@ func (l *Locator) locateMeta(ctx context.Context, key string) (Entry, error) {
 			if d.Server == "" {
 				break // not assigned yet; do not cache it
 			}
-			entries = append(entries, Entry{Table: d.Table, Start: d.Start, End: d.End, Server: d.Server})
+			entries = append(entries, impliedStart(entries, Entry{Table: d.Table, Start: d.Start, End: d.End, Server: d.Server}))
 		}
 		if len(entries) == 0 {
 			lastErr = fmt.Errorf("metadata: the root tablet has no assigned METADATA tablet for %q", key)
@@ -253,7 +253,7 @@ func (l *Locator) locateUser(ctx context.Context, table, row string) (Entry, err
 			if d.Server == "" {
 				break
 			}
-			entries = append(entries, Entry{Table: d.Table, Start: d.Start, End: d.End, Server: d.Server})
+			entries = append(entries, impliedStart(entries, Entry{Table: d.Table, Start: d.Start, End: d.End, Server: d.Server}))
 		}
 		if len(entries) == 0 {
 			first, perr := ParseRow(rows[0])
@@ -283,6 +283,20 @@ func (l *Locator) locateUser(ctx context.Context, table, row string) (Entry, err
 		return entries[0], nil
 	}
 	return Entry{}, fmt.Errorf("metadata: could not locate %q row %q: %w", table, row, lastErr)
+}
+
+// impliedStart sets a tablet's start row from the end of the tablet before it.
+// A tablet's range is "from where the previous one ended", so a split needs only
+// one new METADATA row (the left child's) and leaves the existing row, which now
+// describes the right child, with a recorded start that is too small until it is
+// tidied. The first row of a lookup has no predecessor here and keeps what its
+// descriptor says; if that is stale, the request fails and the entry is
+// evicted, which costs one round trip.
+func impliedStart(prev []Entry, e Entry) Entry {
+	if n := len(prev); n > 0 && prev[n-1].Table == e.Table && prev[n-1].End != "" {
+		e.Start = prev[n-1].End
+	}
+	return e
 }
 
 func backoff(step int) time.Duration {
