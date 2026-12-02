@@ -117,7 +117,7 @@ func (m *metaSource) Rows(ctx context.Context, server, start string, limit int) 
 	defer cancel()
 	stream, err := tc.ScanRange(actx, &pb.ScanRangeRequest{
 		Table: metadata.MetadataTable, StartRow: start, RowLimit: int64(limit),
-		Options: &pb.ReadOptions{},
+		Options: &pb.ReadOptions{}, ClampToTablet: true,
 	})
 	if err != nil {
 		return nil, mapMetaErr(err)

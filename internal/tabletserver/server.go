@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -51,8 +52,14 @@ type Config struct {
 	SessionTTL time.Duration
 
 	MemtableBytes int64
-	SSTable       sstable.WriterOptions
-	Policy        tablet.Policy
+	// SplitBytes is the size of a tablet's own SSTables at which the server splits
+	// it in two (Section 5: tablets are typically 100 to 200MB). Zero disables
+	// splitting.
+	SplitBytes int64
+	// SplitCheckInterval is how often tablets are checked. Default 200ms.
+	SplitCheckInterval time.Duration
+	SSTable            sstable.WriterOptions
+	Policy             tablet.Policy
 	// NoAutoCompact turns off background compaction.
 	NoAutoCompact bool
 	CommitLog     commitlog.Options
@@ -75,6 +82,10 @@ type Server struct {
 	grpc   *grpc.Server
 	lis    net.Listener
 
+	// adminMu serializes the operations that change which tablets the server
+	// serves: assign, unassign and split.
+	adminMu sync.Mutex
+
 	mu      sync.RWMutex
 	tablets map[string][]*served // by table, sorted by start row
 	schemas map[string]map[string]tablet.FamilyPolicy
@@ -82,6 +93,12 @@ type Server struct {
 	// Test hooks; see export_test.go.
 	hookBeforeMutate func(row string)
 	hookBeforeClose  func()
+	// hookAfterSplitCommit runs after a split is committed in METADATA and before
+	// the server loads the children.
+	hookAfterSplitCommit func()
+
+	quit     chan struct{} // closed when the server begins to shut down
+	quitOnce sync.Once
 
 	serving atomic.Bool
 	stopped atomic.Bool
@@ -120,7 +137,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	return &Server{
 		cfg: cfg, tablets: map[string][]*served{}, schemas: map[string]map[string]tablet.FamilyPolicy{},
-		lost: make(chan struct{}),
+		lost: make(chan struct{}), quit: make(chan struct{}),
 	}, nil
 }
 
@@ -184,6 +201,10 @@ func (s *Server) Start(ctx context.Context) error {
 	s.wg.Add(2)
 	go func() { defer s.wg.Done(); s.grpc.Serve(lis) }()
 	go s.watchLease()
+	if s.cfg.SplitBytes > 0 {
+		s.wg.Add(1)
+		go s.splitLoop()
+	}
 	return nil
 }
 
@@ -207,10 +228,13 @@ func (s *Server) watchLease() {
 	if s.stopped.Load() {
 		return
 	}
+	s.signalQuit()
 	s.serving.Store(false)
 	s.cutOff(false)
 	close(s.lost) // after the tablets are gone, so Lost means nothing is served
 }
+
+func (s *Server) signalQuit() { s.quitOnce.Do(func() { close(s.quit) }) }
 
 // ok reports whether the server may serve. It checks the client's own view of
 // the lease, which ends before the lock service's does.
@@ -233,6 +257,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	if !s.stopped.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.signalQuit()
 	s.retireAll(true)
 	s.serving.Store(false)
 	s.release()
@@ -247,6 +272,7 @@ func (s *Server) Crash() {
 	if !s.stopped.CompareAndSwap(false, true) {
 		return
 	}
+	s.signalQuit()
 	s.serving.Store(false)
 	s.sess.Abandon()
 	s.cutOff(false)
@@ -303,10 +329,18 @@ func (s *Server) remove(st *served) {
 	ts := s.tablets[st.table]
 	for i, x := range ts {
 		if x == st {
-			s.tablets[st.table] = append(ts[:i:i], ts[i+1:]...)
-			return
+			ts = append(ts[:i:i], ts[i+1:]...)
+			break
 		}
 	}
+	if len(ts) == 0 {
+		// Forget the schema with the last tablet, so a table that is deleted and
+		// created again with different column families is not read with the old.
+		delete(s.tablets, st.table)
+		delete(s.schemas, st.table)
+		return
+	}
+	s.tablets[st.table] = ts
 }
 
 // FlushTablets writes the memtable of every tablet of an ordinary table out as
@@ -387,12 +421,17 @@ func (s *Server) find(table, row string) *served {
 
 // ---- tablet assignment ----------------------------------------------------------
 
-func tabletDir(table, end string) string {
-	e := "max"
-	if end != "" {
-		e = hex.EncodeToString([]byte(end))
+// tabletDir is where a tablet writes its own SSTables. It is keyed by the whole
+// row range, so a tablet never shares a directory with the tablet it was split
+// from, and the parent's files are recognizably someone else's.
+func tabletDir(table, start, end string) string {
+	enc := func(s, empty string) string {
+		if s == "" {
+			return empty
+		}
+		return hex.EncodeToString([]byte(s))
 	}
-	return fmt.Sprintf("tablets/%s/%s", table, e)
+	return fmt.Sprintf("tablets/%s/%s-%s", table, enc(start, "min"), enc(end, "max"))
 }
 
 var metadataFamilies = map[string]tablet.FamilyPolicy{metadata.FamilyTablet: {}, metadata.FamilyLoc: {}}
@@ -430,6 +469,12 @@ func (s *Server) familiesFor(ctx context.Context, table string) (map[string]tabl
 // assign loads a tablet (Section 5.2). Assigning a tablet the server already
 // serves is a no-op, so the master can repeat a request whose answer it lost.
 func (s *Server) assign(ctx context.Context, r *pb.TabletRange) error {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	return s.assignLocked(ctx, r)
+}
+
+func (s *Server) assignLocked(ctx context.Context, r *pb.TabletRange) error {
 	if err := s.ok(); err != nil {
 		return err
 	}
@@ -449,7 +494,7 @@ func (s *Server) assign(ctx context.Context, r *pb.TabletRange) error {
 	}
 	t, err := tablet.Open(tablet.Options{
 		Table: r.Table, StartRow: r.StartRow, EndRow: r.EndRow,
-		FS: s.cfg.FS, Dir: tabletDir(r.Table, r.EndRow), Store: store, Log: s.log,
+		FS: s.cfg.FS, Dir: tabletDir(r.Table, r.StartRow, r.EndRow), Store: store, Log: s.log,
 		Families: fams, MemtableBytes: s.cfg.MemtableBytes, SSTable: s.cfg.SSTable,
 		Policy: s.cfg.Policy, AutoCompact: !s.cfg.NoAutoCompact,
 	})
@@ -470,6 +515,8 @@ func (s *Server) assign(ctx context.Context, r *pb.TabletRange) error {
 // memtable while still serving, stops serving, and compacts again to capture
 // what arrived meanwhile, so the next server needs no commit log.
 func (s *Server) unassign(ctx context.Context, r *pb.TabletRange) (*pb.TabletMetadata, error) {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
 	st := s.find(r.Table, r.StartRow)
 	if st == nil || st.start != r.StartRow || st.end != r.EndRow {
 		return nil, tablet.ErrWrongTablet
@@ -626,6 +673,11 @@ func (r *rpc) ScanRange(req *pb.ScanRangeRequest, stream pb.TabletServer_ScanRan
 		return err
 	}
 	defer st.gate.RUnlock()
+	// The range must lie within this tablet unless the caller asked for clamping.
+	// An empty end row means the end of the table, so it only fits the last tablet.
+	if !req.ClampToTablet && st.end != "" && (req.EndRow == "" || req.EndRow > st.end) {
+		return wire.ToStatus(tablet.ErrWrongTablet)
+	}
 	var batch []*pb.Cell
 	flush := func() error {
 		if len(batch) == 0 {
@@ -654,7 +706,37 @@ func (r *rpc) ScanRange(req *pb.ScanRangeRequest, stream pb.TabletServer_ScanRan
 	return flush()
 }
 
+// checkMaster refuses a request from a master that has been replaced. The token
+// is the lock service's fencing token for the master lock, so a master that was
+// paused past its lease and has not noticed is turned away here.
+func (s *Server) checkMaster(ctx context.Context, token uint64) error {
+	if token == 0 {
+		return nil
+	}
+	if err := s.cfg.Lock.CheckLock(ctx, metadata.MasterPath, token); err != nil {
+		if errors.Is(err, lockservice.ErrFenced) {
+			return wire.ErrStaleMaster
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *rpc) ListTablets(ctx context.Context, req *pb.ListTabletsRequest) (*pb.ListTabletsResponse, error) {
+	if err := r.s.ok(); err != nil {
+		return nil, wire.ToStatus(err)
+	}
+	out := &pb.ListTabletsResponse{}
+	for _, ti := range r.s.Tablets() {
+		out.Tablets = append(out.Tablets, &pb.TabletRange{Table: ti.Table, StartRow: ti.Start, EndRow: ti.End})
+	}
+	return out, nil
+}
+
 func (r *rpc) TabletAssign(ctx context.Context, req *pb.TabletAssignRequest) (*pb.TabletAssignResponse, error) {
+	if err := r.s.checkMaster(ctx, req.MasterToken); err != nil {
+		return nil, wire.ToStatus(err)
+	}
 	rg := req.GetTablet().GetRange()
 	if rg == nil {
 		return nil, status.Error(codes.InvalidArgument, "tablet range required")
@@ -666,6 +748,9 @@ func (r *rpc) TabletAssign(ctx context.Context, req *pb.TabletAssignRequest) (*p
 }
 
 func (r *rpc) TabletUnassign(ctx context.Context, req *pb.TabletUnassignRequest) (*pb.TabletUnassignResponse, error) {
+	if err := r.s.checkMaster(ctx, req.MasterToken); err != nil {
+		return nil, wire.ToStatus(err)
+	}
 	if req.Range == nil {
 		return nil, status.Error(codes.InvalidArgument, "tablet range required")
 	}
@@ -674,4 +759,152 @@ func (r *rpc) TabletUnassign(ctx context.Context, req *pb.TabletUnassignRequest)
 		return nil, wire.ToStatus(err)
 	}
 	return &pb.TabletUnassignResponse{Tablet: md}, nil
+}
+
+// ---- splitting -----------------------------------------------------------------
+
+// splitLoop splits tablets that have grown past SplitBytes. In the paper the
+// tablet server initiates splits, because it is the one that knows how big a
+// tablet is (Section 5.2).
+func (s *Server) splitLoop() {
+	defer s.wg.Done()
+	interval := s.cfg.SplitCheckInterval
+	if interval <= 0 {
+		interval = 200 * time.Millisecond
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+		case <-s.quit:
+			return
+		}
+		if s.ok() != nil {
+			continue
+		}
+		s.mu.RLock()
+		var big []*served
+		for table, ts := range s.tablets {
+			if table == metadata.MetadataTable {
+				continue // METADATA tablets are not split here
+			}
+			for _, st := range ts {
+				if st.t.OwnedBytes() >= s.cfg.SplitBytes {
+					big = append(big, st)
+				}
+			}
+		}
+		s.mu.RUnlock()
+		for _, st := range big {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			s.Split(ctx, st.table, st.start)
+			cancel()
+		}
+	}
+}
+
+// Split divides the tablet of table that starts at start in two at the median
+// row of its data. It reports whether a split happened.
+//
+// The tablet stops serving only while its memtable is flushed a second time.
+// The split is committed by one write to METADATA: the new row for the left
+// child. A tablet's start row is implied by the end row before it, so the
+// existing row now describes the right child, with no second write needed to
+// keep the two consistent (Section 5.2: the split is committed by recording
+// information for the new tablet in METADATA). The children share the parent's
+// SSTables until each rewrites its own with a major compaction.
+func (s *Server) Split(ctx context.Context, table, start string) (bool, error) {
+	if table == metadata.MetadataTable {
+		return false, errors.New("tabletserver: METADATA tablets are not split by the server")
+	}
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	st := s.find(table, start)
+	if st == nil || st.start != start {
+		return false, tablet.ErrWrongTablet
+	}
+	if err := st.t.MinorCompaction(); err != nil {
+		return false, err
+	}
+	row, ok := st.t.SplitPoint()
+	if !ok {
+		return false, nil
+	}
+
+	// Take the parent out of service and make its last flush.
+	s.remove(st)
+	st.gate.Lock()
+	st.retired = true
+	err := st.t.MinorCompaction()
+	m := st.t.Manifest()
+	st.t.Close()
+	st.gate.Unlock()
+	parent := &pb.TabletRange{Table: table, StartRow: st.start, EndRow: st.end}
+	if err != nil {
+		s.assignLocked(ctx, parent)
+		return false, err
+	}
+
+	// Commit. This one row is the split.
+	left := metadata.Descriptor{
+		Table: table, Start: st.start, End: row, Server: s.addr,
+		SSTables: m.SSTables, Redo: m.Redo, NextFile: 1,
+	}
+	_, err = s.client.Mutate(ctx, metadata.MetadataTable, left.Key(), []tablet.Mutation{
+		tablet.Set(metadata.FamilyTablet, metadata.QualMeta, left.EncodeMeta()),
+		tablet.Set(metadata.FamilyLoc, metadata.QualServer, []byte(s.addr)),
+	})
+	if err != nil {
+		s.assignLocked(ctx, parent) // nothing changed in METADATA; serve the parent again
+		return false, fmt.Errorf("tabletserver: committing the split: %w", err)
+	}
+	// Tidy the existing row's recorded start; correctness does not depend on it.
+	right := metadata.Descriptor{
+		Table: table, Start: row, End: st.end, Server: s.addr,
+		SSTables: m.SSTables, Redo: m.Redo, NextFile: m.NextFile,
+	}
+	s.client.Mutate(ctx, metadata.MetadataTable, right.Key(), []tablet.Mutation{
+		tablet.Set(metadata.FamilyTablet, metadata.QualMeta, right.EncodeMeta()),
+	})
+
+	if h := s.hookAfterSplitCommit; h != nil {
+		h()
+	}
+
+	// Serve both halves.
+	for _, r := range []*pb.TabletRange{
+		{Table: table, StartRow: st.start, EndRow: row},
+		{Table: table, StartRow: row, EndRow: st.end},
+	} {
+		if err := s.assignLocked(ctx, r); err != nil {
+			return true, fmt.Errorf("tabletserver: loading a child after the split: %w", err)
+		}
+	}
+	go s.reportSplit(parent, left.Proto(), right.Proto())
+	// Each child rewrites the parent's SSTables, keeping only its own rows, so the
+	// parent's files can be collected.
+	for _, r := range []string{st.start, row} {
+		if child := s.find(table, r); child != nil {
+			go child.t.MajorCompaction()
+		}
+	}
+	return true, nil
+}
+
+// reportSplit tells the master about a split. It is a courtesy: the master also
+// finds new tablets when it scans METADATA, so a lost report is harmless.
+func (s *Server) reportSplit(parent *pb.TabletRange, left, right *pb.TabletMetadata) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	f, err := s.cfg.Lock.Get(ctx, metadata.MasterInfoPath)
+	if err != nil {
+		return
+	}
+	conn, err := grpc.NewClient(string(f.Data), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	pb.NewMasterClient(conn).ReportSplit(ctx, &pb.ReportSplitRequest{Parent: parent, Left: left, Right: right})
 }
