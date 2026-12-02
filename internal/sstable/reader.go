@@ -179,6 +179,19 @@ func (r *Reader) Largest() []byte {
 	return r.index[len(r.index)-1].lastKey
 }
 
+// Size returns the size of the SSTable file in bytes.
+func (r *Reader) Size() int64 { return r.f.Size() }
+
+// BlockLastKeys returns the last key of each data block, in order. They are a
+// cheap sample of the SSTable's key distribution, used to pick a split point.
+func (r *Reader) BlockLastKeys() [][]byte {
+	out := make([][]byte, len(r.index))
+	for i, e := range r.index {
+		out[i] = e.lastKey
+	}
+	return out
+}
+
 // HasBloomFilter reports whether the SSTable was written with a Bloom filter.
 func (r *Reader) HasBloomFilter() bool { return r.bloom != nil }
 

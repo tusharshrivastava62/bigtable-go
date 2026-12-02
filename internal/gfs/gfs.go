@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ErrNotExist is returned when a file does not exist. It matches
@@ -66,6 +67,11 @@ type FS interface {
 	SyncDir(dir string) error
 	// Size returns the length of a file.
 	Size(name string) (int64, error)
+	// ModTime returns when a file was last written. The master's garbage
+	// collection uses it to leave alone files that are too new to judge.
+	ModTime(name string) (time.Time, error)
+	// Dirs returns the names of the subdirectories of dir, sorted.
+	Dirs(dir string) ([]string, error)
 }
 
 // Local is an FS rooted at a directory on the local disk.
@@ -220,6 +226,40 @@ func (l *Local) Size(name string) (int64, error) {
 		return 0, err
 	}
 	return st.Size(), nil
+}
+
+func (l *Local) ModTime(name string) (time.Time, error) {
+	p, err := l.path(name)
+	if err != nil {
+		return time.Time{}, err
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return st.ModTime(), nil
+}
+
+func (l *Local) Dirs(dir string) ([]string, error) {
+	p, err := l.path(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func syncDir(dir string) error {
