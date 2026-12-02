@@ -1,8 +1,10 @@
 package commitlog
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +70,8 @@ type Log struct {
 	reqs    chan *request
 
 	segCounter atomic.Uint64
+	segMu      sync.Mutex
+	segMax     map[string]uint64 // highest sequence number in each closed segment
 	lanes      [2]*lane
 	active     int // owned by the dispatcher goroutine
 
@@ -83,6 +87,7 @@ type request struct {
 // batch is one group commit. complete is idempotent: the first writer to
 // finish wins, and later ones are no-ops.
 type batch struct {
+	maxSeq uint64
 	frame  []byte
 	reqs   []*request
 	once   sync.Once
@@ -125,6 +130,7 @@ func Open(fs gfs.FS, dir string, opts Options) (*Log, error) {
 		return nil, err
 	}
 	var maxSeq, maxSeg uint64
+	segMax := map[string]uint64{}
 	for _, n := range names {
 		id, _ := parseSegmentName(n)
 		if id > maxSeg {
@@ -138,12 +144,19 @@ func Open(fs gfs.FS, dir string, opts Options) (*Log, error) {
 			if r.Seq > maxSeq {
 				maxSeq = r.Seq
 			}
+			if r.Seq > segMax[n] {
+				segMax[n] = r.Seq
+			}
+		}
+		if _, ok := segMax[n]; !ok {
+			segMax[n] = 0
 		}
 	}
 	l := &Log{
 		fs: fs, dir: dir, opts: opts,
 		nextSeq: maxSeq + 1,
 		reqs:    make(chan *request, 4096),
+		segMax:  segMax,
 	}
 	l.segCounter.Store(maxSeg)
 	for i := range l.lanes {
@@ -205,6 +218,7 @@ func (l *Log) Close() error {
 			if err := ln.file.Close(); err != nil && first == nil {
 				first = err
 			}
+			l.noteClosed(ln.segName, ln.segMax)
 		}
 	}
 	return first
@@ -243,8 +257,15 @@ func (l *Log) dispatch() {
 			for i, r := range reqs {
 				encs[i] = r.enc
 			}
+			var maxSeq uint64
+			for _, e := range encs {
+				if q := binary.LittleEndian.Uint64(e[seqOffset:]); q > maxSeq {
+					maxSeq = q
+				}
+			}
 			b := &batch{
-				frame: buildFrame(encs), reqs: reqs,
+				maxSeq: maxSeq,
+				frame:  buildFrame(encs), reqs: reqs,
 				done: make(chan struct{}), failed: make(chan struct{}, 2),
 			}
 			err = l.commit(b)
@@ -297,13 +318,15 @@ func (l *Log) commit(b *batch) error {
 
 // lane is one of the two log writers.
 type lane struct {
-	log    *Log
-	in     chan *batch
-	file   gfs.WriteFile
-	size   int64
-	broken atomic.Bool
-	errMu  sync.Mutex
-	err    error
+	log     *Log
+	in      chan *batch
+	file    gfs.WriteFile
+	size    int64
+	segName string
+	segMax  uint64 // highest sequence number written to the current segment
+	broken  atomic.Bool
+	errMu   sync.Mutex
+	err     error
 }
 
 func (w *lane) lastErr() error {
@@ -318,7 +341,7 @@ func (w *lane) run() {
 		if b.isDone() {
 			continue // the other writer already finished this batch
 		}
-		if err := w.write(b.frame); err != nil {
+		if err := w.write(b); err != nil {
 			w.errMu.Lock()
 			w.err = err
 			w.errMu.Unlock()
@@ -333,8 +356,9 @@ func (w *lane) run() {
 // write appends a frame to the lane's current segment and syncs it. A write
 // error leaves the file in an unknown state, so the lane is retired rather than
 // retried.
-func (w *lane) write(frame []byte) error {
+func (w *lane) write(b *batch) error {
 	l := w.log
+	frame := b.frame
 	if w.file == nil || w.size >= l.opts.SegmentSize {
 		if err := w.roll(); err != nil {
 			return err
@@ -344,6 +368,9 @@ func (w *lane) write(frame []byte) error {
 		return err
 	}
 	w.size += int64(len(frame))
+	if b.maxSeq > w.segMax {
+		w.segMax = b.maxSeq
+	}
 	if !l.opts.NoSync {
 		if err := w.file.Sync(); err != nil {
 			return err
@@ -360,6 +387,7 @@ func (w *lane) roll() error {
 			return err
 		}
 		w.file = nil
+		l.noteClosed(w.segName, w.segMax)
 	}
 	name := segmentName(l.segCounter.Add(1))
 	f, err := l.fs.OpenAppend(l.dir + "/" + name)
@@ -370,7 +398,7 @@ func (w *lane) roll() error {
 		f.Close()
 		return err
 	}
-	w.file, w.size = f, 0
+	w.file, w.size, w.segName, w.segMax = f, 0, name, 0
 	return nil
 }
 
@@ -388,3 +416,40 @@ func (l *Log) Segments() ([]string, error) { return ListSegments(l.fs, l.dir) }
 
 // Dir returns the directory holding the log's segments.
 func (l *Log) Dir() string { return l.dir }
+
+func (l *Log) noteClosed(segment string, maxSeq uint64) {
+	l.segMu.Lock()
+	l.segMax[segment] = maxSeq
+	l.segMu.Unlock()
+}
+
+// TrimTo deletes the closed segments whose records all have sequence numbers at
+// or below minSeq, and returns their names. The caller passes the lowest redo
+// point of any tablet that still needs this log: every record at or below it is
+// already in an SSTable. The segments being written are never touched.
+func (l *Log) TrimTo(minSeq uint64) ([]string, error) {
+	l.segMu.Lock()
+	var victims []string
+	for name, max := range l.segMax {
+		if max <= minSeq {
+			victims = append(victims, name)
+		}
+	}
+	l.segMu.Unlock()
+	sort.Strings(victims)
+	var removed []string
+	for _, name := range victims {
+		if err := l.fs.Remove(l.dir + "/" + name); err != nil {
+			return removed, err
+		}
+		// A sorted copy of a deleted segment is no use, and its presence would
+		// make the sorted set look complete for the wrong segments.
+		l.fs.Remove(SortedSegmentPath(l.dir, name))
+		l.fs.Remove(SortedSegmentPath(l.dir, name) + ".idx")
+		l.segMu.Lock()
+		delete(l.segMax, name)
+		l.segMu.Unlock()
+		removed = append(removed, name)
+	}
+	return removed, nil
+}
