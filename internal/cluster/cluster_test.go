@@ -150,18 +150,11 @@ func TestWriteReadAndScanAcrossTablets(t *testing.T) {
 		t.Errorf("early stop saw %d cells", n)
 	}
 
-	// Tablets really are spread across servers.
-	used := 0
+	// The master spread the tablets, METADATA's included, over every server.
 	for _, s := range c.Servers {
-		for _, ti := range s.Tablets() {
-			if ti.Table == "webtable" {
-				used++
-				break
-			}
+		if len(s.Tablets()) == 0 {
+			t.Errorf("%s holds no tablets", s.ID())
 		}
-	}
-	if used != 3 {
-		t.Errorf("webtable tablets are on %d servers, want 3", used)
 	}
 }
 
@@ -418,7 +411,7 @@ func TestStopUnregistersAtOnceAndCrashAfterTheLease(t *testing.T) {
 }
 
 func TestServerStopsServingWhenItsLeaseIsLost(t *testing.T) {
-	c := start(t, Options{Servers: 3, SessionTTL: 600 * time.Millisecond})
+	c := start(t, Options{Servers: 3, SessionTTL: 600 * time.Millisecond, NoMaster: true})
 	newWebtable(t, c)
 	ctx := ctxFor(t, 30*time.Second)
 	if _, err := c.Client.Mutate(ctx, "webtable", "r", set("", "anchor", "q", "1")); err != nil {
@@ -462,7 +455,7 @@ func hostOf(c *Cluster, table, row string) *tabletserver.Server {
 }
 
 func TestRestartedServerReplaysItsCommitLog(t *testing.T) {
-	c := start(t, Options{Servers: 3, SessionTTL: 500 * time.Millisecond})
+	c := start(t, Options{Servers: 3, SessionTTL: 500 * time.Millisecond, NoMaster: true})
 	newWebtable(t, c)
 	ctx := ctxFor(t, 60*time.Second)
 	for i := 0; i < 40; i++ {
@@ -523,7 +516,7 @@ func readDescriptor(ctx context.Context, c *Cluster, d metadata.Descriptor) (met
 }
 
 func TestGracefulStopLeavesNothingToReplay(t *testing.T) {
-	c := start(t, Options{Servers: 3})
+	c := start(t, Options{Servers: 3, NoMaster: true})
 	newWebtable(t, c)
 	ctx := ctxFor(t, 60*time.Second)
 	for i := 0; i < 30; i++ {
@@ -575,12 +568,8 @@ func TestShutdownFlushesEveryTablet(t *testing.T) {
 	}
 	// Every tablet was flushed: each has SSTables on disk.
 	found := 0
-	for _, end := range []string{"68", "70", ""} {
-		e := "max"
-		if end != "" {
-			e = end
-		}
-		names, _ := c.FS.List("tablets/webtable/" + e)
+	for _, dir := range []string{"min-68", "68-70", "70-max"} {
+		names, _ := c.FS.List("tablets/webtable/" + dir)
 		for _, n := range names {
 			if strings.HasSuffix(n, ".sst") {
 				found++
@@ -609,7 +598,7 @@ func TestStopFlushesATabletWhoseMetadataIsOnTheSameServer(t *testing.T) {
 	if took := time.Since(begin); took > 3*time.Second {
 		t.Errorf("Stop took %v", took)
 	}
-	names, _ := c.FS.List("tablets/webtable/max")
+	names, _ := c.FS.List("tablets/webtable/min-max")
 	flushed := false
 	for _, n := range names {
 		flushed = flushed || strings.HasSuffix(n, ".sst")
@@ -620,7 +609,7 @@ func TestStopFlushesATabletWhoseMetadataIsOnTheSameServer(t *testing.T) {
 }
 
 func TestIncrementsAreNotRetriedWhenTheOutcomeIsUnknown(t *testing.T) {
-	c := start(t, Options{Servers: 3, SessionTTL: 500 * time.Millisecond})
+	c := start(t, Options{Servers: 3, SessionTTL: 500 * time.Millisecond, NoMaster: true})
 	newWebtable(t, c)
 	ctx := ctxFor(t, 30*time.Second)
 	c.Client.Mutate(ctx, "webtable", "r", set("", "anchor", "q", "x"))

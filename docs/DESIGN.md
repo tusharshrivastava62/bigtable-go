@@ -343,3 +343,92 @@ nothing can locate the root until its location is published.
 server's commit log; that is Stage 4. Tablets are assigned by the harness, not
 detected and reassigned. Tablet splits are Stage 3c. Table schemas are read from
 the lock service once and cached.
+
+## Master, recovery and splits (`internal/master`, `tablet`, `tabletserver`; Sections 5.2, 5.3, 6)
+
+**A redo point for every commit log.** A commit log sequence number belongs to the
+log it came from. The first version of the manifest held a single number, so a
+tablet that moved from server A to B skipped the records in B's own log that were
+numbered at or below A's. If B crashed before its first flush, acknowledged writes
+were lost. The manifest now lists every log that may hold unflushed data for the
+tablet, each with its own redo point, as the paper's METADATA rows do. Opening a
+tablet replays all of them, other servers' logs first, and records this server's
+log in the manifest before serving, so that if this server dies the next owner
+knows where to look. That is also how recovery from a dead server works: the new
+owner replays the dead server's log from the recorded point.
+
+A tablet with no entry for this server's log has no data in it: whatever it holds
+for the table's name predates the tablet being here (a table that was deleted and
+created again, say). Its redo point starts at the end of the log, settled before
+anything is replayed. And a replayed log cannot bring back data that a major
+compaction dropped, because the redo point moves past it when the data is flushed.
+
+**The master keeps no durable state.** When one takes over it rebuilds its view
+from three sources (Section 5.2): the servers directory in the lock service, which
+says who is alive; each live server, which says what it is serving; and METADATA,
+which says what tablets exist. It also bootstraps a cluster that has none. At most
+one master is active, by holding the master lock; standbys wait for it. Every
+assignment carries the lock's fencing token and a tablet server checks it against
+the lock service, so a master that was paused and replaced is refused.
+
+**Order of assignment.** The root tablet comes first, since nothing in METADATA can
+be read without it and its location is in the lock service. Then the other
+METADATA tablets, then ordinary ones, because loading a tablet reads its manifest
+from METADATA. The master queries servers for what they serve only after
+bootstrapping; doing it before made it assign the root tablet a second time.
+
+**A live server is trusted to hold what it was given.** During a split or a move a
+server is briefly not serving a tablet it is about to. If the master reassigned a
+tablet the moment a server failed to report it, the tablet would be on two servers
+and one's writes would be lost; with that behavior, 121 to 192 of 480 acknowledged
+writes disappeared in the split test on every run. The master now takes a tablet
+back only when its server's registration is gone (the session expired, which a
+server notices first, since its own lease check ends before the lock service's),
+or after the server has failed to report it for MissingLimit checks in a row.
+METADATA's recorded server is matched by address, so a server that restarted under
+the same name, listening elsewhere, is not mistaken for the one that held it.
+
+**Splits.** A tablet server splits a tablet when its own SSTables pass a size, at
+the median row of its block index. A tablet's start row is implied by the end of
+the tablet before it, so a split is committed by writing one new METADATA row, the
+left child's. The existing row now describes the right child. No second write is
+needed to keep the two consistent, and no state exists in which they overlap. If
+the server dies right after that write, before loading either half, the master
+finds both in METADATA and assigns them (`TestCrashRightAfterASplitCommit`).
+
+The parent stops serving only while its last memtable is flushed and the row is
+written; requests that arrive are told "wrong tablet" and relocate. The children
+share the parent's SSTables, which are immutable, until each rewrites its own with
+a major compaction. Compaction therefore stays within the tablet's own rows. Each
+tablet's directory is keyed by its whole row range, so the parent's files are never
+mistaken for a child's own and a fresh child is not split again before it has
+written anything. The recorded start row of the existing row can be too small until
+it is tidied, so the client library takes a tablet's start from the end of the
+tablet before it whenever one lookup returns several rows.
+
+**Scans must not be silently clamped.** A client's cache can say one tablet covers
+`[a, c)` after it has split into `[a, b)` and `[b, c)`. The server serving `a` used
+to clamp the scan to its half and return a normal complete result, so the client
+moved on and skipped `[b, c)`. It showed up as a flake, about one run in four. A
+scan request now must lie within the tablet it reaches, otherwise the server
+answers "wrong tablet" and the client relocates. Only METADATA lookups, which
+deliberately read as far as a tablet goes, ask for clamping.
+
+**Garbage collection** is a mark and sweep (Section 6, exploiting immutability).
+Mark: every SSTable listed in any METADATA row, plus the root tablet's manifest
+file. Sweep: delete files in the tablet directories that nothing references and
+that are older than the start of the mark phase by a grace period. A compaction
+writes its output and only then records it, and a sweep between the two would
+delete a file about to become live; files that new are never touched.
+`TestGarbageCollectionRespectsTheGracePeriod` fails if the grace period is ignored.
+
+**Load balancing** counts tablets and moves one at a time from the busiest server to
+the idlest through the graceful unassign path, only when there is nothing
+unassigned. It is deliberately simple; the paper does not describe its algorithm
+either.
+
+**Limits.** Recovery from a dead server replays that server's whole commit log,
+filtered to the tablet, one tablet at a time. Stage 4 replaces it with the sorted,
+segmented path of Section 6. Commit logs are never deleted. A manifest's list of
+logs only grows. METADATA tablets other than the root are assigned and recovered
+but not split. A split briefly blocks writes to the tablet.

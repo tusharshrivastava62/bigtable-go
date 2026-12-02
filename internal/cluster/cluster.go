@@ -19,12 +19,15 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tusharshrivastava62/bigtable-go/internal/client"
 	"github.com/tusharshrivastava62/bigtable-go/internal/gfs"
 	"github.com/tusharshrivastava62/bigtable-go/internal/lockservice"
+	"github.com/tusharshrivastava62/bigtable-go/internal/master"
 	"github.com/tusharshrivastava62/bigtable-go/internal/metadata"
 	pb "github.com/tusharshrivastava62/bigtable-go/internal/proto"
 	"github.com/tusharshrivastava62/bigtable-go/internal/tablet"
@@ -44,8 +47,16 @@ type Options struct {
 	// processes would, instead of in-process.
 	LockOverGRPC bool
 	SessionTTL   time.Duration
-	// Server adjusts each tablet server's configuration.
+	// Masters is how many masters to start; one becomes active and the others
+	// wait. Default 1.
+	Masters int
+	// NoMaster starts no master. The harness then bootstraps METADATA and places
+	// tablets itself, which tests of the tablet server and client use to control
+	// exactly where tablets are.
+	NoMaster bool
+	// Server and Master adjust each tablet server's and master's configuration.
 	Server func(*tabletserver.Config)
+	Master func(*master.Config)
 }
 
 // FamilySpec declares a column family and its garbage-collection policy.
@@ -62,6 +73,7 @@ type Cluster struct {
 	Lock    lockservice.Store // what servers and clients use
 	Client  *client.Client
 	Servers []*tabletserver.Server
+	Masters []*master.Master
 
 	local    *lockservice.LocalStore
 	raft     *lockservice.InmemCluster
@@ -102,7 +114,75 @@ func Start(ctx context.Context, opts Options) (*Cluster, error) {
 		}
 	}
 	c.Client = client.New(c.Lock, client.Options{})
+	if !opts.NoMaster {
+		n := opts.Masters
+		if n <= 0 {
+			n = 1
+		}
+		for i := 0; i < n; i++ {
+			if _, err := c.StartMaster(ctx, nil); err != nil {
+				c.Close()
+				return nil, err
+			}
+		}
+		// Wait for one to finish its startup protocol.
+		if err := c.WaitMaster(ctx); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
 	return c, nil
+}
+
+// StartMaster starts another master.
+func (c *Cluster) StartMaster(ctx context.Context, mod func(*master.Config)) (*master.Master, error) {
+	cfg := master.Config{
+		FS: c.FS, Lock: c.Lock, SessionTTL: c.opts.SessionTTL,
+		ReconcileInterval: 50 * time.Millisecond, ScanInterval: 200 * time.Millisecond,
+	}
+	if c.opts.Master != nil {
+		c.opts.Master(&cfg)
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	m, err := master.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.Start(ctx); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.Masters = append(c.Masters, m)
+	c.mu.Unlock()
+	return m, nil
+}
+
+// ActiveMaster returns the master that currently holds the master lock, if any.
+func (c *Cluster) ActiveMaster() *master.Master {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.Masters {
+		if m.Active() {
+			return m
+		}
+	}
+	return nil
+}
+
+// WaitMaster waits until some master is active.
+func (c *Cluster) WaitMaster(ctx context.Context) error {
+	for {
+		if c.ActiveMaster() != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster: no master became active: %w", ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func (c *Cluster) startLock() error {
@@ -200,6 +280,12 @@ func (c *Cluster) teardown(stop func(*tabletserver.Server)) {
 		c.Client.Close()
 	}
 	c.mu.Lock()
+	masters := append([]*master.Master(nil), c.Masters...)
+	c.mu.Unlock()
+	for _, m := range masters {
+		m.Crash()
+	}
+	c.mu.Lock()
 	servers := append([]*tabletserver.Server(nil), c.Servers...)
 	for _, conn := range c.conns {
 		conn.Close()
@@ -263,15 +349,24 @@ func (c *Cluster) pick() *tabletserver.Server {
 	return s
 }
 
-// Assign asks server to load the tablet described by d.
-func (c *Cluster) Assign(ctx context.Context, server string, d metadata.Descriptor) error {
+// Assign asks server to load the tablet described by d. An optional master token
+// is sent as the fencing token; without one the request is unchecked, as the
+// static assigner's always are.
+func (c *Cluster) Assign(ctx context.Context, server string, d metadata.Descriptor, token ...uint64) error {
 	tc, err := c.admin(server)
 	if err != nil {
 		return err
 	}
-	_, err = tc.TabletAssign(ctx, &pb.TabletAssignRequest{Tablet: d.Proto()})
+	req := &pb.TabletAssignRequest{Tablet: d.Proto()}
+	if len(token) > 0 {
+		req.MasterToken = token[0]
+	}
+	_, err = tc.TabletAssign(ctx, req)
 	return err
 }
+
+// NewClient returns a fresh client library with a cold location cache.
+func NewClient(c *Cluster) *client.Client { return client.New(c.Lock, client.Options{}) }
 
 // SetLocation records in METADATA which server serves a tablet.
 func (c *Cluster) SetLocation(ctx context.Context, d metadata.Descriptor, server string) error {
@@ -340,6 +435,9 @@ func (c *Cluster) CreateTable(ctx context.Context, name string, families []Famil
 	if err := metadata.ValidateTableName(name); err != nil {
 		return err
 	}
+	if !c.opts.NoMaster {
+		return c.createViaMaster(ctx, name, families, splits)
+	}
 	if err := c.Bootstrap(ctx); err != nil {
 		return err
 	}
@@ -373,10 +471,43 @@ func (c *Cluster) CreateTable(ctx context.Context, name string, families []Famil
 	return nil
 }
 
+func (c *Cluster) createViaMaster(ctx context.Context, name string, families []FamilySpec, splits []string) error {
+	req := &pb.CreateTableRequest{Table: name, SplitRows: splits}
+	for _, f := range families {
+		req.Families = append(req.Families, &pb.ColumnFamilySpec{
+			Name: f.Name, MaxVersions: int32(f.MaxVersions), MaxAgeMicros: f.MaxAge.Microseconds(),
+		})
+	}
+	var last error
+	for attempt := 0; attempt < 100; attempt++ {
+		mc, closeConn, err := master.Connect(ctx, c.Lock)
+		if err == nil {
+			_, err = mc.CreateTable(ctx, req)
+			closeConn()
+			if err == nil {
+				return nil
+			}
+			if status.Code(err) != codes.Unavailable {
+				return err
+			}
+		}
+		last = err
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster: creating table %q: %w", name, last)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return last
+}
+
 // MoveTablet moves a tablet to another server the way the master does for a
 // graceful migration (Section 6): the old server compacts, stops serving and
 // compacts again, then the new server loads it.
 func (c *Cluster) MoveTablet(ctx context.Context, table, start, end string, to *tabletserver.Server) error {
+	if m := c.ActiveMaster(); m != nil {
+		return m.MoveTablet(ctx, table, start, end, to.ID())
+	}
 	var from *tabletserver.Server
 	for _, s := range c.Servers {
 		for _, ti := range s.Tablets() {
