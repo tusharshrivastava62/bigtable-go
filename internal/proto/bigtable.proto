@@ -122,11 +122,17 @@ message MutateRequest {
   string table = 1;
   string row = 2;
   repeated Mutation mutations = 3;
+  // Identifies this mutation so that a retry is applied at most once. A server
+  // that has already applied a mutation with this ID to the row returns the
+  // original result instead of applying it again. Empty means no protection.
+  string request_id = 4;
 }
 
 message MutateResponse {
   // Commit timestamp assigned to cells written without an explicit timestamp.
   int64 commit_timestamp_micros = 1;
+  // The request had already been applied; nothing was written this time.
+  bool duplicate = 2;
 }
 
 // ScanRangeRequest scans rows in [start_row, end_row). An empty end_row means

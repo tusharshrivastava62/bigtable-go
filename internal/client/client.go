@@ -11,9 +11,12 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -29,9 +32,12 @@ import (
 	"github.com/tusharshrivastava62/bigtable-go/internal/wire"
 )
 
+var nextHistID atomic.Int64
+
 // ErrMaybeApplied is returned when a mutation that is not safe to repeat failed
-// in a way that leaves it unknown whether the server applied it. The client does
-// not retry such a mutation on its own.
+// in a way that leaves it unknown whether the server applied it. With request IDs
+// (the default) every mutation is safe to repeat and this is never returned; with
+// NoDedup, the client does not retry such a mutation on its own.
 var ErrMaybeApplied = errors.New("client: the mutation may or may not have been applied")
 
 // Options configures a Client.
@@ -42,6 +48,17 @@ type Options struct {
 	AttemptTimeout time.Duration
 	// Prefetch is how many METADATA rows one lookup reads. Default 8.
 	Prefetch int
+	// NoDedup turns off request IDs. By default each mutation carries an ID that
+	// the tablet records atomically with the write, so a retry after an ambiguous
+	// failure (the response was lost, the server died after logging the write) is
+	// applied at most once, and the client can retry freely. Without IDs a retried
+	// blind write can be applied twice, which a linearizable history cannot
+	// explain: a value can reappear after another client overwrote it. Turning
+	// them off saves a cell per write, as the paper's Bigtable does, and the
+	// client then retries only what is provably safe.
+	NoDedup bool
+	// History, if set, records every operation for the linearizability checker.
+	History *History
 }
 
 // Client reads and writes tables.
@@ -49,6 +66,10 @@ type Client struct {
 	lock lockservice.Store
 	loc  *metadata.Locator
 	opts Options
+
+	id  string // names this client in request IDs
+	hid int    // names it in a History
+	seq atomic.Uint64
 
 	mu    sync.Mutex
 	conns map[string]*grpc.ClientConn
@@ -62,7 +83,10 @@ func New(lock lockservice.Store, opts Options) *Client {
 	if opts.AttemptTimeout <= 0 {
 		opts.AttemptTimeout = 5 * time.Second
 	}
-	c := &Client{lock: lock, opts: opts, conns: map[string]*grpc.ClientConn{}}
+	var raw [8]byte
+	rand.Read(raw[:])
+	c := &Client{lock: lock, opts: opts, conns: map[string]*grpc.ClientConn{}, id: hex.EncodeToString(raw[:]),
+		hid: int(nextHistID.Add(1) - 1)}
 	c.loc = metadata.NewLocator(lock, (*metaSource)(c))
 	if opts.Prefetch > 0 {
 		c.loc.Prefetch = opts.Prefetch
@@ -203,7 +227,16 @@ func (c *Client) withTablet(ctx context.Context, table, row string, repeatable b
 		case wire.IsWrongTablet(err):
 			c.loc.Invalidate(entry)
 			last = err
-			continue // nothing ran; go again at once
+			// Nothing ran, so this is always safe to repeat. The first retry is
+			// immediate, since a stale cache entry is the usual cause. If METADATA
+			// still names the old server, as it can while a tablet is being split
+			// or moved, asking again at once gets the same answer; wait for it.
+			if attempt > 0 {
+				if err := sleep(ctx, backoff(attempt-1)); err != nil {
+					return err
+				}
+			}
+			continue
 		case isUnavailable(err) || errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded:
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -229,6 +262,18 @@ func isUnavailable(err error) bool { return status.Code(err) == codes.Unavailabl
 // Read returns the live cells of one row, ordered by column and then newest
 // version first.
 func (c *Client) Read(ctx context.Context, table, row string, opts tablet.ReadOptions) ([]cell.Cell, error) {
+	var call int64
+	if h := c.opts.History; h != nil {
+		call = h.now()
+	}
+	out, err := c.read(ctx, table, row, opts)
+	if h := c.opts.History; h != nil {
+		h.add(Op{Client: c.histID(), Kind: KindRead, Table: table, Row: row, Cells: out, Call: call, Return: h.now(), Err: err})
+	}
+	return out, err
+}
+
+func (c *Client) read(ctx context.Context, table, row string, opts tablet.ReadOptions) ([]cell.Cell, error) {
 	var out []cell.Cell
 	err := c.withTablet(ctx, table, row, true, func(ctx context.Context, tc pb.TabletServerClient) error {
 		resp, err := tc.Read(ctx, &pb.ReadRequest{Table: table, Row: row, Options: wire.ReadOptionsToProto(opts)})
@@ -258,6 +303,30 @@ func repeatable(muts []tablet.Mutation) bool {
 // Mutate applies a set of operations to one row atomically (Section 3). It
 // returns the commit timestamp.
 func (c *Client) Mutate(ctx context.Context, table, row string, muts []tablet.Mutation) (int64, error) {
+	var call int64
+	if h := c.opts.History; h != nil {
+		call = h.now()
+	}
+	ts, err := c.mutate(ctx, table, row, muts)
+	if h := c.opts.History; h != nil {
+		h.add(Op{Client: c.histID(), Kind: KindMutate, Table: table, Row: row, Mutations: muts,
+			Call: call, Return: h.now(), Err: err, Definite: err != nil && definiteFailure(err)})
+	}
+	return ts, err
+}
+
+// definiteFailure reports whether a failed mutation certainly changed nothing: it
+// was rejected before any server wrote it. Anything else (a timeout, a dropped
+// connection, giving up after retries) leaves open that it was applied.
+func definiteFailure(err error) bool {
+	return errors.Is(err, tablet.ErrUnknownFamily) || errors.Is(err, tablet.ErrEmptyMutation) ||
+		errors.Is(err, tablet.ErrNotCounter) || errors.Is(err, metadata.ErrNoSuchTable)
+}
+
+// histID gives each client a small integer for the history.
+func (c *Client) histID() int { return c.hid }
+
+func (c *Client) mutate(ctx context.Context, table, row string, muts []tablet.Mutation) (int64, error) {
 	req := &pb.MutateRequest{Table: table, Row: row}
 	for _, m := range muts {
 		pm, err := wire.MutationToProto(m)
@@ -266,8 +335,15 @@ func (c *Client) Mutate(ctx context.Context, table, row string, muts []tablet.Mu
 		}
 		req.Mutations = append(req.Mutations, pm)
 	}
+	// With an ID the tablet applies the mutation at most once however often it is
+	// sent, so it is always safe to retry.
+	safe := repeatable(muts)
+	if !c.opts.NoDedup {
+		req.RequestId = fmt.Sprintf("%s-%d", c.id, c.seq.Add(1))
+		safe = true
+	}
 	var ts int64
-	err := c.withTablet(ctx, table, row, repeatable(muts), func(ctx context.Context, tc pb.TabletServerClient) error {
+	err := c.withTablet(ctx, table, row, safe, func(ctx context.Context, tc pb.TabletServerClient) error {
 		resp, err := tc.Mutate(ctx, req)
 		if err != nil {
 			return err

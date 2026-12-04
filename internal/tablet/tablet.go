@@ -33,6 +33,13 @@ const (
 	// compaction.
 	DefaultMemtableBytes = 4 << 20
 	rowLockStripes       = 256
+
+	// InternalFamily holds the markers that make retried mutations safe. It is
+	// the tablet's own: clients cannot write it and never see it.
+	InternalFamily = "_req"
+	// DefaultDedupWindow is how long a mutation's marker is kept, and so how long
+	// a retry of it is recognized.
+	DefaultDedupWindow = 10 * time.Minute
 )
 
 var (
@@ -85,6 +92,9 @@ type Options struct {
 	AutoCompact bool
 	// Now supplies the clock for timestamps and age-based collection.
 	Now func() time.Time
+	// DedupWindow is how long the record of an applied mutation is kept. A client
+	// must finish retrying within it. Default 10 minutes.
+	DedupWindow time.Duration
 }
 
 // Stats counts tablet activity.
@@ -95,6 +105,8 @@ type Stats struct {
 	MergeCompacts   atomic.Int64
 	MajorCompacts   atomic.Int64
 	ReplayedRecords atomic.Int64
+	// Duplicates counts retried mutations recognized and not applied again.
+	Duplicates atomic.Int64
 	// SSTable activity of files since replaced by compactions.
 	retiredBlockReads    atomic.Int64
 	retiredBloomNegative atomic.Int64
@@ -188,6 +200,9 @@ func Open(opts Options) (*Tablet, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.DedupWindow <= 0 {
+		opts.DedupWindow = DefaultDedupWindow
 	}
 	if opts.Policy == nil {
 		opts.Policy = PaperPolicy{MemtableBytes: opts.MemtableBytes}
@@ -512,7 +527,12 @@ func (t *Tablet) nextTs() int64 {
 	}
 }
 
-func (t *Tablet) policyFor(family string) FamilyPolicy { return t.opts.Families[family] }
+func (t *Tablet) policyFor(family string) FamilyPolicy {
+	if family == InternalFamily {
+		return FamilyPolicy{MaxAge: t.opts.DedupWindow}
+	}
+	return t.opts.Families[family]
+}
 
 // ---------------------------------------------------------------------------
 // Reads
@@ -534,6 +554,10 @@ type ReadOptions struct {
 	// MaxVersions is the number of versions returned per column, newest
 	// first. Zero means 1; AllVersions means no limit.
 	MaxVersions int
+
+	// internal lets a read see the tablet's own bookkeeping family. Only code in
+	// this package can set it.
+	internal bool
 }
 
 // AllVersions asks for every version of each column.
@@ -663,6 +687,9 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 		if !vis.observe(k) {
 			continue
 		}
+		if k.Family == InternalFamily && !opts.internal {
+			continue
+		}
 		if !opts.matchesColumn(k.Family, k.Qualifier) || !opts.matchesTime(k.Timestamp) {
 			continue
 		}
@@ -720,7 +747,18 @@ func (t *Tablet) rowLock(row string) *sync.Mutex {
 // read or write of data under a single row key is atomic). It returns the
 // largest timestamp it assigned or used.
 func (t *Tablet) Mutate(row string, muts []Mutation) (int64, error) {
-	return t.modify(row, nil, func([]cell.Cell) ([]Mutation, error) { return muts, nil })
+	ts, _, err := t.modify(row, nil, "", func([]cell.Cell) ([]Mutation, error) { return muts, nil })
+	return ts, err
+}
+
+// MutateWithID is Mutate made safe to retry. requestID names this mutation; if a
+// mutation with that ID was already applied to the row, nothing is written and
+// the original commit timestamp is returned with duplicate set. Applying a
+// mutation and recording its ID is one atomic row write, so the record is as
+// durable as the data: it survives a crash, a recovery from the commit log, a
+// split and a move to another server.
+func (t *Tablet) MutateWithID(row string, muts []Mutation, requestID string) (ts int64, duplicate bool, err error) {
+	return t.modify(row, nil, requestID, func([]cell.Cell) ([]Mutation, error) { return muts, nil })
 }
 
 // ReadModifyWrite reads a row, lets fn compute mutations from what it read, and
@@ -728,15 +766,25 @@ func (t *Tablet) Mutate(row string, muts []Mutation) (int64, error) {
 // (Section 3: single-row transactions for atomic read-modify-write sequences).
 // If fn returns no mutations, nothing is written.
 func (t *Tablet) ReadModifyWrite(row string, opts ReadOptions, fn func(current []cell.Cell) ([]Mutation, error)) (int64, error) {
-	return t.modify(row, &opts, fn)
+	ts, _, err := t.modify(row, &opts, "", fn)
+	return ts, err
 }
 
-func (t *Tablet) modify(row string, readOpts *ReadOptions, fn func([]cell.Cell) ([]Mutation, error)) (int64, error) {
+// markerFor returns the cell that records an applied mutation: one column of the
+// internal family named by the request ID, holding the commit timestamp.
+func markerFor(row, requestID string, markerTs, commitTs int64) cell.Cell {
+	return cell.Cell{
+		Key:   cell.Key{Row: row, Family: InternalFamily, Qualifier: requestID, Timestamp: markerTs, Kind: cell.KindPut},
+		Value: EncodeCounter(commitTs),
+	}
+}
+
+func (t *Tablet) modify(row string, readOpts *ReadOptions, requestID string, fn func([]cell.Cell) ([]Mutation, error)) (int64, bool, error) {
 	if t.closed.Load() {
-		return 0, ErrClosed
+		return 0, false, ErrClosed
 	}
 	if !t.inRange(row) {
-		return 0, ErrWrongTablet
+		return 0, false, ErrWrongTablet
 	}
 	t.barrier.RLock()
 	defer t.barrier.RUnlock()
@@ -744,27 +792,49 @@ func (t *Tablet) modify(row string, readOpts *ReadOptions, fn func([]cell.Cell) 
 	l.Lock()
 	defer l.Unlock()
 
+	// A retry of a mutation that already took effect is recognized under the row
+	// lock, so two attempts racing each other cannot both apply it.
+	if requestID != "" {
+		got, err := t.Read(row, ReadOptions{
+			Columns: []ColumnFilter{{Family: InternalFamily, Qualifier: requestID}}, internal: true,
+		})
+		if err != nil {
+			return 0, false, err
+		}
+		if len(got) > 0 {
+			ts, err := DecodeCounter(got[0].Value)
+			if err != nil {
+				return 0, false, err
+			}
+			t.Stats.Duplicates.Add(1)
+			return ts, true, nil
+		}
+	}
+
 	var cur []cell.Cell
 	if readOpts != nil {
 		var err error
 		if cur, err = t.Read(row, *readOpts); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	muts, err := fn(cur)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if readOpts != nil && len(muts) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	cells, ts, err := t.resolve(row, muts)
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	if requestID != "" {
+		cells = append(cells, markerFor(row, requestID, t.nextTs(), ts))
 	}
 	seq, err := t.opts.Log.Append(t.opts.Table, row, cells)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if t.afterAppend != nil {
 		t.afterAppend(row)
@@ -773,14 +843,14 @@ func (t *Tablet) modify(row string, readOpts *ReadOptions, fn func([]cell.Cell) 
 	mem := t.ver.mem
 	t.mu.RUnlock()
 	if err := mem.Apply(row, cells); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	t.noteSeq(seq)
 	t.Stats.Mutations.Add(1)
 	if t.opts.AutoCompact && mem.ApproximateSize() >= t.opts.MemtableBytes {
 		t.kickCompactor()
 	}
-	return ts, nil
+	return ts, false, nil
 }
 
 // resolve turns mutations into cells with final timestamps. Timestamps are
@@ -863,6 +933,9 @@ func (t *Tablet) resolve(row string, muts []Mutation) ([]cell.Cell, int64, error
 }
 
 func (t *Tablet) checkFamily(family string) error {
+	if family == InternalFamily {
+		return fmt.Errorf("%w: %q is reserved", ErrUnknownFamily, family)
+	}
 	if t.opts.Families == nil {
 		return nil
 	}

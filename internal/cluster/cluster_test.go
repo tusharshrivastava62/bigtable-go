@@ -608,27 +608,32 @@ func TestStopFlushesATabletWhoseMetadataIsOnTheSameServer(t *testing.T) {
 	}
 }
 
-func TestIncrementsAreNotRetriedWhenTheOutcomeIsUnknown(t *testing.T) {
+// Without request IDs a mutation that cannot safely be repeated is not retried
+// when its outcome is unknown. With them (the default) every mutation is safe to
+// retry, so the client keeps trying.
+func TestRetryPolicyWithAndWithoutRequestIDs(t *testing.T) {
 	c := start(t, Options{Servers: 3, SessionTTL: 500 * time.Millisecond, NoMaster: true})
 	newWebtable(t, c)
 	ctx := ctxFor(t, 30*time.Second)
 	c.Client.Mutate(ctx, "webtable", "r", set("", "anchor", "q", "x"))
 	hostOf(c, "webtable", "r").Crash()
 
-	// An increment cannot safely be repeated if the first try may have run.
-	short := ctxFor(t, 5*time.Second)
-	start := time.Now()
-	_, err := c.Client.Mutate(short, "webtable", "r", []tablet.Mutation{tablet.Increment("anchor", "n", 1)})
+	legacy := client.New(c.Lock, client.Options{NoDedup: true})
+	defer legacy.Close()
+	begin := time.Now()
+	_, err := legacy.Mutate(ctxFor(t, 5*time.Second), "webtable", "r", []tablet.Mutation{tablet.Increment("anchor", "n", 1)})
 	if !errors.Is(err, client.ErrMaybeApplied) {
-		t.Errorf("increment against a dead server: %v, want ErrMaybeApplied", err)
+		t.Errorf("an increment without an ID against a dead server: %v, want ErrMaybeApplied", err)
 	}
-	if time.Since(start) > 3*time.Second {
-		t.Errorf("the increment kept retrying for %v", time.Since(start))
+	if time.Since(begin) > 3*time.Second {
+		t.Errorf("the increment kept retrying for %v", time.Since(begin))
 	}
-	// A plain write is repeatable, so the client keeps trying until it gives up.
-	_, err = c.Client.Mutate(ctxFor(t, 1*time.Second), "webtable", "r", set("", "anchor", "q", "y"))
+
+	// With an ID the client retries until it gives up, and never reports the
+	// outcome as unknown.
+	_, err = c.Client.Mutate(ctxFor(t, 3*time.Second), "webtable", "r", []tablet.Mutation{tablet.Increment("anchor", "n", 1)})
 	if err == nil || errors.Is(err, client.ErrMaybeApplied) {
-		t.Errorf("a repeatable write against a dead server: %v", err)
+		t.Errorf("an increment with an ID against a dead server: %v", err)
 	}
 }
 

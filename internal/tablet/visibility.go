@@ -68,7 +68,11 @@ func (v *visibility) observe(k cell.Key) bool {
 		v.colDel.add(k.Timestamp)
 		return false
 	}
-	if v.rowDel.covers(k.Timestamp) || v.famDel.covers(k.Timestamp) || v.colDel.covers(k.Timestamp) {
+	// The record of an applied mutation is not user data and a row deletion does
+	// not touch it: if it did, a client whose acknowledgement was lost could
+	// retry after someone deleted the row, and its write would be applied again.
+	rowDeleted := k.Family != InternalFamily && v.rowDel.covers(k.Timestamp)
+	if rowDeleted || v.famDel.covers(k.Timestamp) || v.colDel.covers(k.Timestamp) {
 		return false
 	}
 	if v.policy.MaxAge > 0 && k.Timestamp < v.now-v.policy.MaxAge.Microseconds() {

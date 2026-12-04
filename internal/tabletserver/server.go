@@ -52,6 +52,9 @@ type Config struct {
 	SessionTTL time.Duration
 
 	MemtableBytes int64
+	// DedupWindow is how long a tablet remembers an applied mutation's ID, so that
+	// a retry within it is not applied again. Default 10 minutes.
+	DedupWindow time.Duration
 	// SplitBytes is the size of a tablet's own SSTables at which the server splits
 	// it in two (Section 5: tablets are typically 100 to 200MB). Zero disables
 	// splitting.
@@ -505,7 +508,7 @@ func (s *Server) assignLocked(ctx context.Context, r *pb.TabletRange) error {
 		Table: r.Table, StartRow: r.StartRow, EndRow: r.EndRow,
 		FS: s.cfg.FS, Dir: tabletDir(r.Table, r.StartRow, r.EndRow), Store: store, Log: s.log,
 		Families: fams, MemtableBytes: s.cfg.MemtableBytes, SSTable: s.cfg.SSTable,
-		Policy: s.cfg.Policy, AutoCompact: !s.cfg.NoAutoCompact,
+		Policy: s.cfg.Policy, AutoCompact: !s.cfg.NoAutoCompact, DedupWindow: s.cfg.DedupWindow,
 	})
 	if err != nil {
 		return err
@@ -664,14 +667,14 @@ func (r *rpc) Mutate(ctx context.Context, req *pb.MutateRequest) (*pb.MutateResp
 	}
 	// Re-check the lease after taking the tablet: the write is acknowledged only
 	// if the server could still have been serving when it finished.
-	ts, err := st.t.Mutate(req.Row, muts)
+	ts, dup, err := st.t.MutateWithID(req.Row, muts, req.RequestId)
 	if err != nil {
 		return nil, wire.ToStatus(err)
 	}
 	if err := r.s.ok(); err != nil {
 		return nil, wire.ToStatus(err)
 	}
-	return &pb.MutateResponse{CommitTimestampMicros: ts}, nil
+	return &pb.MutateResponse{CommitTimestampMicros: ts, Duplicate: dup}, nil
 }
 
 const scanBatch = 512
