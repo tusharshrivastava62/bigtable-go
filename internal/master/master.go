@@ -688,6 +688,28 @@ func (m *Master) load(id string) int {
 	return n
 }
 
+// currentRedo returns the redo points METADATA holds for a tablet now. The
+// master's copy of a descriptor can predate the flush a stopping server did on
+// its way out, and deciding what to sort from the old redo points sorts logs
+// with nothing left to replay. If the row cannot be read the cached copy is the
+// best there is: the server that loads the tablet reads its own manifest, so a
+// stale answer here costs time, not correctness.
+func (m *Master) currentRedo(ctx context.Context, d metadata.Descriptor) map[string]uint64 {
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cells, err := m.client.Read(rctx, metadata.MetadataTable, d.Key(), tablet.ReadOptions{
+		Columns: []tablet.ColumnFilter{{Family: metadata.FamilyTablet, Qualifier: metadata.QualMeta}},
+	})
+	if err != nil || len(cells) == 0 {
+		return d.Redo
+	}
+	var md pb.TabletMetadata
+	if proto.Unmarshal(cells[0].Value, &md) != nil {
+		return d.Redo
+	}
+	return metadata.FromProto(&md).Redo
+}
+
 // leastLoaded returns the live server with the fewest tablets, skipping any in
 // exclude.
 func (m *Master) leastLoaded(exclude map[string]bool) *serverState {
@@ -750,7 +772,7 @@ func (m *Master) assignUnassigned(ctx context.Context) error {
 		// If the tablet has unflushed data in a dead server's log, have that log
 		// sorted first so the tablet reads only its own slice of it.
 		var sortTime time.Duration
-		dead := m.deadLogsToRecover(t.desc.Redo)
+		dead := m.deadLogsToRecover(m.currentRedo(ctx, t.desc))
 		for _, dir := range dead {
 			d, err := m.ensureSorted(ctx, dir)
 			sortTime += d

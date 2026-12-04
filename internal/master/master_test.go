@@ -575,7 +575,9 @@ func TestTabletsSplitUnderLoad(t *testing.T) {
 
 	missing := 0
 	for row := range acked {
-		if cs, err := c.Client.Read(ctx, "t", row, tablet.ReadOptions{}); err != nil || len(cs) != 1 {
+		cs, err := c.Client.Read(ctx, "t", row, tablet.ReadOptions{})
+		if err != nil || len(cs) != 1 {
+			t.Logf("row %q: %d cells, err %v", row, len(cs), err)
 			missing++
 		}
 	}
