@@ -510,8 +510,17 @@ func TestMergingCompaction(t *testing.T) {
 	if got := e.read("r03", all); got != "f:q@99=in-memtable "+before {
 		t.Errorf("merged view differs:\n got %s\nwant %s", got, "f:q@99=in-memtable "+before)
 	}
-	if err := e.tab.MergingCompaction(1, 2); err == nil {
-		t.Error("a run that excludes the newest SSTable must not absorb the memtable")
+	// A run that excludes the newest SSTable merges without the memtable, whose
+	// data is newer than the SSTables in between.
+	e.mutate("r04", SetAt("f", "q", 100, b("still-in-memtable")))
+	if err := e.tab.MergingCompaction(1, 3); err != nil {
+		t.Fatal(err)
+	}
+	if e.tab.MemtableSize() == 0 {
+		t.Error("a run that excludes the newest SSTable absorbed the memtable")
+	}
+	if got := e.read("r04", all); !strings.Contains(got, "still-in-memtable") {
+		t.Errorf("r04 = %s", got)
 	}
 }
 

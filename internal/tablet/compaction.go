@@ -50,6 +50,7 @@ type SSTInfo struct {
 	Name    string
 	Entries uint64
 	Blocks  int
+	Bytes   int64
 }
 
 // PolicyState is what a Policy sees when it decides.
@@ -102,6 +103,72 @@ func (p PaperPolicy) Pick(s PolicyState) Action {
 	return Action{}
 }
 
+// SizeTieredPolicy merges runs of SSTables of similar size. Each new SSTable
+// starts small; once MinMerge neighbours are within Ratio of each other in size
+// they become one SSTable of about their combined size, so a byte is rewritten
+// about once per tier instead of once per merge of the newest few. Reads consult
+// more SSTables than under PaperPolicy right after a merge, fewer on average
+// once the tiers fill.
+type SizeTieredPolicy struct {
+	MemtableBytes int64   // default DefaultMemtableBytes
+	MinMerge      int     // SSTables of one tier needed before merging; default 4
+	MaxMerge      int     // most SSTables merged at once; default 8
+	Ratio         float64 // size spread within a tier; default 2
+}
+
+func (p SizeTieredPolicy) Pick(s PolicyState) Action {
+	memBytes := p.MemtableBytes
+	if memBytes <= 0 {
+		memBytes = DefaultMemtableBytes
+	}
+	minMerge, maxMerge, ratio := p.MinMerge, p.MaxMerge, p.Ratio
+	if minMerge < 2 {
+		minMerge = 4
+	}
+	if maxMerge < minMerge {
+		maxMerge = 2 * minMerge
+	}
+	if ratio < 1 {
+		ratio = 2
+	}
+	if s.MemtableBytes >= memBytes {
+		return Action{Kind: ActionMinor}
+	}
+	n := len(s.SSTables)
+	for i := 0; i+minMerge <= n; i++ {
+		lo, hi := s.SSTables[i].Bytes, s.SSTables[i].Bytes
+		j := i + 1
+		for ; j < n && j-i < maxMerge; j++ {
+			b := s.SSTables[j].Bytes
+			nlo, nhi := min(lo, b), max(hi, b)
+			if float64(nhi) > ratio*float64(nlo) {
+				break
+			}
+			lo, hi = nlo, nhi
+		}
+		if j-i >= minMerge {
+			return Action{Kind: ActionMerge, Lo: i, Hi: j}
+		}
+	}
+	return Action{}
+}
+
+// FlushOnlyPolicy writes the memtable out when it fills and never merges. It is
+// the lower bound on write amplification and the upper bound on read cost, for
+// comparison.
+type FlushOnlyPolicy struct{ MemtableBytes int64 }
+
+func (p FlushOnlyPolicy) Pick(s PolicyState) Action {
+	memBytes := p.MemtableBytes
+	if memBytes <= 0 {
+		memBytes = DefaultMemtableBytes
+	}
+	if s.MemtableBytes >= memBytes {
+		return Action{Kind: ActionMinor}
+	}
+	return Action{}
+}
+
 // MinorCompaction writes the memtable out as a new SSTable.
 func (t *Tablet) MinorCompaction() error {
 	err := t.compact(0, 0, true, false)
@@ -111,10 +178,12 @@ func (t *Tablet) MinorCompaction() error {
 	return err
 }
 
-// MergingCompaction merges the memtable and the SSTables [lo, hi), counted
-// newest first, into one SSTable.
+// MergingCompaction merges the SSTables [lo, hi), counted newest first, into
+// one SSTable. When the run starts at the newest SSTable the memtable is
+// included; a run that starts later leaves the memtable alone, since its data
+// is newer than the SSTables in between.
 func (t *Tablet) MergingCompaction(lo, hi int) error {
-	err := t.compact(lo, hi, true, false)
+	err := t.compact(lo, hi, lo == 0, false)
 	if err == nil {
 		t.Stats.MergeCompacts.Add(1)
 	}
@@ -254,6 +323,9 @@ func (t *Tablet) compact(lo, hi int, includeMem, dropDeletes bool) error {
 	t.mu.Lock()
 	t.ver = &version{mem: t.ver.mem, ssts: ssts}
 	t.mu.Unlock()
+	if added != nil {
+		t.Stats.CompactionBytes.Add(added.r.Size())
+	}
 	// Drop the version's reference to the replaced SSTables. Readers that
 	// already hold one keep the file open until they finish. The files stay on
 	// disk for the master's garbage collection to remove (Section 6).
@@ -342,7 +414,7 @@ func (t *Tablet) runPolicyOnce(lastMajor *time.Time) bool {
 	t.mu.RLock()
 	st := PolicyState{MemtableBytes: t.ver.mem.ApproximateSize(), SinceMajor: time.Since(*lastMajor)}
 	for _, f := range t.ver.ssts {
-		st.SSTables = append(st.SSTables, SSTInfo{Name: f.name, Entries: f.r.NumEntries(), Blocks: f.r.NumBlocks()})
+		st.SSTables = append(st.SSTables, SSTInfo{Name: f.name, Entries: f.r.NumEntries(), Blocks: f.r.NumBlocks(), Bytes: f.r.Size()})
 	}
 	t.mu.RUnlock()
 	var err error
