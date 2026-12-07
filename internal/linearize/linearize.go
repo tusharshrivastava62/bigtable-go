@@ -69,6 +69,9 @@ func describeValue(v string) string {
 	if len(v) == 8 {
 		return fmt.Sprintf("%q/%d", v, int64(binary.BigEndian.Uint64([]byte(v))))
 	}
+	if len(v) > 28 {
+		return fmt.Sprintf("%q...(%d bytes)", v[:28], len(v))
+	}
 	return fmt.Sprintf("%q", v)
 }
 
@@ -264,11 +267,33 @@ func Check(ops []client.Op, family, qualifier string, timeout time.Duration) Res
 	return res
 }
 
+// describeRow explains a violation. Adding operations to a history can only add
+// constraints, so if the operations called before some moment cannot be
+// linearized, neither can the whole row. It finds the shortest prefix, by call
+// time, that is already illegal and prints the operations at its end, which
+// include the one that made the history impossible.
 func describeRow(row string, part []porcupine.Operation, m porcupine.Model) string {
 	sort.Slice(part, func(i, j int) bool { return part[i].Call < part[j].Call })
+	single := m
+	single.Partition = nil
+	lo, hi := 1, len(part) // part[:hi] is illegal
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if porcupine.CheckOperations(single, part[:mid]) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	prefix := part[:hi]
+	const tail = 14
+	from := 0
+	if len(prefix) > tail {
+		from = len(prefix) - tail
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "row %q is not linearizable:\n", row)
-	for _, op := range part {
+	fmt.Fprintf(&b, "row %q is not linearizable: the first %d of its %d operations already cannot be ordered; the last %d of those are\n", row, hi, len(part), len(prefix)-from)
+	for _, op := range prefix[from:] {
 		ret := fmt.Sprintf("%d", op.Return)
 		if op.Return == math.MaxInt64 {
 			ret = "never"

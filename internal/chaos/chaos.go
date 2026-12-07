@@ -83,7 +83,7 @@ func (r *Report) String() string {
 		b.WriteString(v)
 	}
 	for _, l := range r.Lost {
-		fmt.Fprintf(&b, "row %q could not be read after the faults stopped\n", l)
+		fmt.Fprintf(&b, "row %s\ncould not be read for a minute after the faults stopped\n", l)
 	}
 	return b.String()
 }
@@ -176,7 +176,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 				break
 			}
 			if time.Now().After(deadline) || ctx.Err() != nil {
-				rep.Lost = append(rep.Lost, row)
+				rep.Lost = append(rep.Lost, fmt.Sprintf("%s: %v\n%s", row, err, describeAssignments(c)))
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -352,4 +352,17 @@ func (n *nemesis) heal() {
 	if raft := n.c.LockCluster(); raft != nil {
 		raft.Heal()
 	}
+}
+
+// describeAssignments says where the active master thinks each tablet is.
+func describeAssignments(c *cluster.Cluster) string {
+	m := c.ActiveMaster()
+	if m == nil {
+		return "no active master"
+	}
+	var b strings.Builder
+	for _, a := range m.Assignments() {
+		fmt.Fprintf(&b, "  %s [%q,%q) on %q\n", a.Table, a.Start, a.End, a.Server)
+	}
+	return b.String()
 }

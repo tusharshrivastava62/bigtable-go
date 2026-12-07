@@ -347,6 +347,7 @@ func (w *lane) run() {
 			w.errMu.Unlock()
 			w.broken.Store(true)
 			b.failed <- struct{}{}
+			w.heal()
 			continue
 		}
 		b.complete(nil)
@@ -378,6 +379,44 @@ func (w *lane) write(b *batch) error {
 		l.Stats.Syncs.Add(1)
 	}
 	return nil
+}
+
+// heal gets a lane that failed a write going again. A failed write leaves its
+// segment in an unknown state, so the segment is closed and left as it is (a
+// reader stops at a damaged frame) and the lane starts a new one. While the disk
+// keeps refusing, the lane stays broken and retries with a growing pause. If
+// both lanes are broken, appends fail; as soon as one heals, they succeed.
+func (w *lane) heal() {
+	l := w.log
+	if w.file != nil {
+		w.file.Close()
+		w.file = nil
+		l.noteClosed(w.segName, w.segMax)
+	}
+	pause := 5 * time.Millisecond
+	for {
+		if l.isClosed() {
+			return
+		}
+		err := w.roll()
+		if err == nil {
+			w.broken.Store(false)
+			return
+		}
+		w.errMu.Lock()
+		w.err = err
+		w.errMu.Unlock()
+		time.Sleep(pause)
+		if pause < 250*time.Millisecond {
+			pause *= 2
+		}
+	}
+}
+
+func (l *Log) isClosed() bool {
+	l.seqMu.Lock()
+	defer l.seqMu.Unlock()
+	return l.closed
 }
 
 func (w *lane) roll() error {

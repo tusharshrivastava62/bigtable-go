@@ -322,6 +322,8 @@ type faultFS struct {
 	// delay and fail are keyed by the order in which append files are opened.
 	delay map[int]time.Duration
 	fail  map[int]bool
+	// failAll makes every file fail, as a disk that has gone away does.
+	failAll bool
 }
 
 func (f *faultFS) OpenAppend(name string) (gfs.WriteFile, error) {
@@ -332,7 +334,7 @@ func (f *faultFS) OpenAppend(name string) (gfs.WriteFile, error) {
 	f.mu.Lock()
 	n := f.opens
 	f.opens++
-	d, fail := f.delay[n], f.fail[n]
+	d, fail := f.delay[n], f.fail[n] || f.failAll
 	f.mu.Unlock()
 	return &faultFile{WriteFile: file, delay: d, fail: fail}, nil
 }
@@ -422,16 +424,43 @@ func TestWriterErrorFailsOverToOtherWriter(t *testing.T) {
 
 func TestBothWritersFailing(t *testing.T) {
 	base := newLocal(t)
-	fs := &faultFS{FS: base, fail: map[int]bool{0: true, 1: true}}
+	fs := &faultFS{FS: base, failAll: true}
 	l := openLog(t, fs, Options{})
 	if _, err := l.Append("t", "r", []cell.Cell{putCell("r", 1)}); !errors.Is(err, ErrFailed) {
 		t.Errorf("err = %v, want ErrFailed", err)
 	}
-	// Once the log has failed it stays failed; no record is acknowledged.
+	// While the disk keeps failing, no record is acknowledged.
 	if _, err := l.Append("t", "r", []cell.Cell{putCell("r", 2)}); !errors.Is(err, ErrFailed) {
 		t.Errorf("second append err = %v, want ErrFailed", err)
 	}
 	l.Close()
+}
+
+// A writer whose file failed starts a new segment instead of staying out of
+// service for good, so a log that lost both writers to a passing fault works
+// again, and what was acknowledged in the meantime is durable.
+func TestLogRecoversAfterBothWritersFail(t *testing.T) {
+	base := newLocal(t)
+	fs := &faultFS{FS: base, fail: map[int]bool{0: true, 1: true}}
+	l := openLog(t, fs, Options{})
+	acked := 0
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 1; acked < 20 && time.Now().Before(deadline); i++ {
+		if _, err := l.Append("t", "r", []cell.Cell{putCell("r", i)}); err == nil {
+			acked++
+		} else if !errors.Is(err, ErrFailed) {
+			t.Fatalf("append %d: %v", i, err)
+		} else {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if acked < 20 {
+		t.Fatalf("the log never recovered: %d appends acknowledged", acked)
+	}
+	l.Close()
+	if got := len(replayAll(t, base)); got < acked {
+		t.Errorf("%d records durable, %d acknowledged", got, acked)
+	}
 }
 
 // --- sorting -----------------------------------------------------------------
