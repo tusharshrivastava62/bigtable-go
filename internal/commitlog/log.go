@@ -232,7 +232,6 @@ func (l *Log) dispatch() {
 			close(ln.in)
 		}
 	}()
-	var fatal error
 	for first := range l.reqs {
 		reqs := []*request{first}
 		size := len(first.enc)
@@ -250,9 +249,7 @@ func (l *Log) dispatch() {
 			}
 		}
 		var err error
-		if fatal != nil {
-			err = fatal
-		} else {
+		{
 			encs := make([][]byte, len(reqs))
 			for i, r := range reqs {
 				encs[i] = r.enc
@@ -269,9 +266,6 @@ func (l *Log) dispatch() {
 				done: make(chan struct{}), failed: make(chan struct{}, 2),
 			}
 			err = l.commit(b)
-			if errors.Is(err, ErrFailed) {
-				fatal = err
-			}
 			if err == nil {
 				l.Stats.Batches.Add(1)
 				l.Stats.Records.Add(int64(len(reqs)))
@@ -286,6 +280,7 @@ func (l *Log) dispatch() {
 // commit hands a batch to the active writer and waits for it to be synced,
 // switching writers if it takes too long or the writer fails.
 func (l *Log) commit(b *batch) error {
+	failures := 0
 	for {
 		w := l.lanes[l.active]
 		if w.broken.Load() {
@@ -307,6 +302,13 @@ func (l *Log) commit(b *batch) error {
 			return b.err
 		case <-b.failed:
 			timer.Stop()
+			// A lane whose write failed starts a new segment and may be back in
+			// service at once, so a disk that fails every write would send the
+			// batch round for ever. Two failures per lane is enough to give up on
+			// this batch; the next one tries again.
+			if failures++; failures >= 4 {
+				return fmt.Errorf("%w: %v / %v", ErrFailed, l.lanes[0].lastErr(), l.lanes[1].lastErr())
+			}
 		case <-timer.C:
 			// The active writer is slow. The batch stays queued there and may
 			// still complete; the other writer takes over from here.

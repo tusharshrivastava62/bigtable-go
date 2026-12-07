@@ -31,7 +31,11 @@ import (
 )
 
 const (
-	frameHeaderSize = 8
+	// A frame starts with a header: a checksum of everything after it, the
+	// payload length, and a checksum of the length alone. The length checksum is
+	// what lets a reader tell a frame that was cut short by a crash (its header is
+	// intact and says more bytes were coming) from one whose length was damaged.
+	frameHeaderSize = 12
 	// maxRecordSize bounds one mutation record.
 	maxRecordSize = 4 << 20
 	// maxBatchBytes bounds one group-commit frame. It also bounds how much
@@ -191,6 +195,7 @@ func buildFrame(recs [][]byte) []byte {
 		buf = append(buf, r...)
 	}
 	binary.LittleEndian.PutUint32(buf[4:], uint32(len(buf)-frameHeaderSize))
+	binary.LittleEndian.PutUint32(buf[8:], crc32.Checksum(buf[4:8], crcTable))
 	binary.LittleEndian.PutUint32(buf[0:], crc32.Checksum(buf[4:], crcTable))
 	return buf
 }

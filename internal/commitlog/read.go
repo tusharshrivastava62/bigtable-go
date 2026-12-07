@@ -88,24 +88,25 @@ func readSegmentFile(f gfs.ReadFile, path string) (SegmentResult, error) {
 			return res, err
 		}
 		sum := binary.LittleEndian.Uint32(hdr[0:])
-		n := int64(binary.LittleEndian.Uint32(hdr[4:]))
-		end := off + frameHeaderSize + n
-		if end > size {
-			// The frame claims more bytes than the file has. That is a torn
-			// tail if what remains could be one batch, otherwise a damaged
-			// length field.
-			if remaining <= maxBatchBytes+frameHeaderSize {
-				res.TornBytes = remaining
-				return res, nil
-			}
-			return res, fmt.Errorf("%w: %s at offset %d: frame length %d exceeds file", ErrCorrupt, path, off, n)
+		if crc32.Checksum(hdr[4:8], crcTable) != binary.LittleEndian.Uint32(hdr[8:]) {
+			// A crash cuts a frame short but does not change what was written, so
+			// a whole header that does not check out is damage.
+			return res, fmt.Errorf("%w: %s at offset %d: damaged frame header", ErrCorrupt, path, off)
 		}
+		n := int64(binary.LittleEndian.Uint32(hdr[4:]))
 		if n > maxBatchBytes {
 			return res, fmt.Errorf("%w: %s at offset %d: frame length %d", ErrCorrupt, path, off, n)
 		}
-		buf := make([]byte, 4+n)
+		end := off + frameHeaderSize + n
+		if end > size {
+			// The header is intact and promises more bytes than the file has: the
+			// write was cut short. It was never acknowledged.
+			res.TornBytes = remaining
+			return res, nil
+		}
+		buf := make([]byte, 8+n)
 		copy(buf, hdr[4:])
-		if _, err := f.ReadAt(buf[4:], off+frameHeaderSize); err != nil && err != io.EOF {
+		if _, err := f.ReadAt(buf[8:], off+frameHeaderSize); err != nil && err != io.EOF {
 			return res, err
 		}
 		recs, derr := decodeFrame(sum, buf)
@@ -128,7 +129,7 @@ func decodeFrame(sum uint32, buf []byte) ([]Record, error) {
 	if crc32.Checksum(buf, crcTable) != sum {
 		return nil, fmt.Errorf("checksum mismatch")
 	}
-	return decodeFramePayload(buf[4:])
+	return decodeFramePayload(buf[8:])
 }
 
 // Replay reads every segment in dir and calls fn for each distinct record in

@@ -1,6 +1,7 @@
 package commitlog
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -293,6 +294,44 @@ func TestMidSegmentCorruptionIsAnError(t *testing.T) {
 	}
 	if _, err := Open(fs, "log", Options{}); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("Open on a corrupt log: err = %v", err)
+	}
+}
+
+// A flipped bit in the length of a frame in the middle of a segment makes the
+// frame claim more bytes than the file has, which looks like an incomplete frame
+// at the end. It is damage to acknowledged data and must not be dropped as a
+// torn tail along with every frame after it.
+func TestDamagedLengthInTheMiddleIsNotATornTail(t *testing.T) {
+	fs, path := writeTwoBatches(t)
+	data, _ := os.ReadFile(path)
+	data[5] ^= 0x40 // the second byte of the first frame's length
+	os.WriteFile(path, data, 0o644)
+	res, err := ReadSegment(fs, "log/"+filepath.Base(path))
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v, torn bytes %d, %d records; want ErrCorrupt", err, res.TornBytes, len(res.Records))
+	}
+}
+
+// A genuine torn tail, cut anywhere inside the last frame, is still dropped
+// quietly: it was never acknowledged.
+func TestTornTailAtEveryCutIsDropped(t *testing.T) {
+	fs, path := writeTwoBatches(t)
+	data, _ := os.ReadFile(path)
+	// Find where the last frame starts.
+	last := 0
+	for off := 0; off < len(data); {
+		last = off
+		off += int(binary.LittleEndian.Uint32(data[off+4:])) + frameHeaderSize
+	}
+	for cut := last + 1; cut < len(data); cut++ {
+		os.WriteFile(path, data[:cut], 0o644)
+		res, err := ReadSegment(fs, "log/"+filepath.Base(path))
+		if err != nil {
+			t.Fatalf("cut at %d of %d: %v", cut, len(data), err)
+		}
+		if len(res.Records) != 9 || res.TornBytes != int64(cut-last) {
+			t.Fatalf("cut at %d: %d records, %d torn bytes; want 9 and %d", cut, len(res.Records), res.TornBytes, cut-last)
+		}
 	}
 }
 
