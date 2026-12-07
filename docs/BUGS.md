@@ -1,0 +1,130 @@
+# Bugs found by breaking it
+
+Each entry says what was wrong, which fault or check exposed it, and what
+changed. Seeds refer to `internal/chaos` (`CHAOS_SEEDS=<n> go test -race
+./internal/chaos`); a seed fixes the nemesis schedule and the clients'
+operations, not the interleaving, so a replay may not fail the same way.
+
+## 1. A retried write could be applied twice
+
+**Fault:** a response lost after the server applied the write (dropped
+responses, `internal/faults`).
+
+**What happened:** the client retried a write whose answer it never saw. For a
+blind `Set` this can make a value reappear after another client overwrote it, a
+history no ordering of the operations explains. For an `Increment` it adds twice.
+The first version of the client therefore refused to retry increments at all,
+which left them with no way to finish through a failure.
+
+**Evidence:** with duplicate detection switched off, 200 increments through
+dropped requests and responses left the counter at 261, 200 plus the 61 dropped
+responses (`TestDroppedRequestsAndResponsesDoNotChangeACounter`).
+
+**Fix:** every mutation carries a request ID. The tablet records it in a
+reserved column family in the same commit-log record as the mutation, so the
+record is as durable as the write: it survives a crash, a flush, a compaction,
+a split and a move to another server. A retry that finds its marker returns the
+original commit timestamp and changes nothing. Markers expire after a window
+(default ten minutes). The client retries every mutation by default; `NoDedup`
+restores the paper's behaviour.
+
+## 2. A row delete erased the record of an applied request
+
+**Fault:** found by `TestDedupMarkersAreInvisibleAndReserved` while writing the
+fix above.
+
+**What happened:** a `DeleteRow` covers every cell of the row older than it,
+including the request markers, so a retry after the delete would have applied
+again.
+
+**Fix:** markers are exempt from row-delete coverage in the visibility rules.
+
+## 3. The master sorted logs that held nothing to replay
+
+**Fault:** a clean `Stop` of a server, with the race detector's timing
+(`TestNoSortingWhenNothingNeedsReplaying`, failing in 2 of 20 runs before any
+other change).
+
+**What happened:** a master pass could read a tablet's descriptor from METADATA
+just before the stopping server flushed it, see the tablet disappear from the
+server, and reassign it using the old redo points. It then sorted a commit log
+whose records had all been flushed. No data was at risk, because the new server
+reads its own manifest, but the sort is the expensive part of recovery.
+
+**Fix:** the master reads the tablet's row again at the point where it decides
+what to sort.
+
+## 4. A client gave up during a split
+
+**Fault:** CPU load while tablets split (`TestTabletsSplitUnderLoad`, 4 failures
+in 72 loaded runs).
+
+**What happened:** on a wrong-tablet reply the client dropped its cache entry and
+retried immediately. While METADATA still named the old server, as it can during
+a split or move, all ten attempts were used within microseconds and the read
+failed with "row is not served by this tablet". Nothing was lost; the test's
+check hid that by counting an unreadable row as a missing one.
+
+**Fix:** the first retry stays immediate, since a stale cache entry is the usual
+cause; later ones back off. 0 failures in 96 loaded runs afterwards. The test now
+reports whether a row was absent or unreadable.
+
+## 5. A commit log could lose both writers for good
+
+**Fault:** two torn log writes in one run (chaos seed 6: 3,526 writes finished
+with their outcome unknown, against a few dozen on other seeds).
+
+**What happened:** the log has two writers so that a slow or failing disk does
+not stall it. A writer whose file failed was retired for the rest of the
+server's life. After two failures the server still served reads and refused every
+write.
+
+**Fix:** a writer whose file failed abandons that segment, opens a new one, and
+retries with a growing pause while the disk keeps refusing.
+`TestLogRecoversAfterBothWritersFail` fails without it.
+
+## 6. A failed batch failed every batch after it
+
+**Fault:** found while testing the fix above.
+
+**What happened:** the dispatcher kept the first `ErrFailed` and returned it for
+every later batch, so a log whose writers had recovered still refused writes.
+Whether the test passed depended on timing.
+
+**Fix:** each batch gets four tries across the two writers and then fails by
+itself. A disk that fails every write still returns `ErrFailed`
+(`TestBothWritersFailing`).
+
+## 7. A damaged frame length was taken for a torn tail, and acknowledged writes disappeared
+
+**Fault:** corrupted reads of files (a bit flipped in about 2% of reads) during a
+recovery. Chaos seeds 34, 37 and 50 each failed on five or more rows at once.
+
+**What happened:** a crash can leave the last frame of a segment incomplete, and
+the reader must drop that quietly: it was never acknowledged. The test for that
+was that the frame claimed more bytes than the file had. A flipped bit in the
+length of a frame in the middle of a segment satisfied it too, and the reader
+dropped that frame and everything after it without an error. After a server was
+killed, its tablets came back several acknowledged writes short.
+
+**Fix:** the frame header carries a checksum of its own length. A whole header
+that does not verify is reported as corruption (`ErrCorrupt`); only an intact
+header that promises bytes that never arrived is a torn tail. A test cuts the
+last frame at every byte and requires each cut to be dropped quietly, and
+another damages a length in the middle and requires an error. The log format
+changed with this fix; no log written before it can be read.
+
+After the fix, chaos seeds 20 to 59 all passed, including the three above.
+
+## Examined, not changed
+
+**A request that outlives its server's lease.** A server can be stopped between
+checking its lease and appending to its log, long enough for the master to
+recover its tablets elsewhere, and then append to a log nobody reads. The client
+is told the write failed (the server checks its lease again before replying).
+`TestWriteAppendedByAZombieAfterRecoveryIsNeverReplayed` confirms that the late
+record does not come back when the tablet is recovered again: the first recovery
+sorts the log into segments that are not written to afterwards, and later
+recoveries read those. The one path that would read the late record is the
+fallback that reads an unsorted log when sorting fails. That window is narrow and
+is not closed.
