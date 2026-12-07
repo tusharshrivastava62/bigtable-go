@@ -177,6 +177,12 @@ func Convert(ops []client.Op, family, qualifier string) []porcupine.Operation {
 			}
 			o := output{}
 			for _, c := range op.Cells {
+				if c.Key.Row != op.Row {
+					// A read of one row returned another row's cell. No order of
+					// writes explains that, so make the output one no state matches.
+					o = output{present: true, value: fmt.Sprintf("<cell of row %q>", c.Key.Row)}
+					break
+				}
 				if c.Key.Family == family && c.Key.Qualifier == qualifier {
 					o = output{present: true, value: string(c.Value)}
 					break

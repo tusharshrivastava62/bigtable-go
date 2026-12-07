@@ -73,6 +73,14 @@ func TestRejectsViolations(t *testing.T) {
 	}
 }
 
+func TestRejectsACellFromAnotherRow(t *testing.T) {
+	op := r(1, "a", str("1"), 3, 4)
+	op.Cells[0].Key.Row = "b"
+	if res := check(w(0, "a", "1", 1, 2), op); res.Ok {
+		t.Error("accepted a read that returned another row's cell")
+	}
+}
+
 func TestRowsAreCheckedSeparately(t *testing.T) {
 	res := check(w(0, "a", "1", 1, 2), r(1, "a", nil, 3, 4), w(0, "b", "1", 1, 2), r(1, "b", str("1"), 3, 4))
 	if res.Ok || res.Rows != 2 || len(res.Violations) != 1 {
