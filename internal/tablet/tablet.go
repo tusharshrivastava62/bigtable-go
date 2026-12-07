@@ -680,6 +680,10 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 		if hi != nil && bytes.Compare(key, hi) >= 0 {
 			break
 		}
+		if lo != nil && bytes.Compare(key, lo) < 0 {
+			return fmt.Errorf("tablet: a scan from %q was handed key %q by source %d of %d (memtable, immutable memtable, then %d SSTables)",
+				lo, key, it.source(), len(children), len(v.ssts))
+		}
 		k, err := cell.DecodeKey(key)
 		if err != nil {
 			return err

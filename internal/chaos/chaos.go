@@ -66,10 +66,13 @@ type Report struct {
 	Faults     map[string]int
 	Result     linearize.Result
 	Lost       []string // rows whose final value could not be read
+	// Anomalies are errors that mean the cluster broke one of its own
+	// invariants, not that it was unavailable.
+	Anomalies []string
 }
 
 // OK is true if the history was linearizable.
-func (r *Report) OK() bool { return r.Result.Ok && len(r.Lost) == 0 }
+func (r *Report) OK() bool { return r.Result.Ok && len(r.Lost) == 0 && len(r.Anomalies) == 0 }
 
 // String formats the report for a failure message or a log.
 func (r *Report) String() string {
@@ -81,6 +84,9 @@ func (r *Report) String() string {
 	fmt.Fprintf(&b, "faults injected: %v\n", r.Faults)
 	for _, v := range r.Result.Violations {
 		b.WriteString(v)
+	}
+	for _, a := range r.Anomalies {
+		fmt.Fprintf(&b, "anomaly: %s\n", a)
 	}
 	for _, l := range r.Lost {
 		fmt.Fprintf(&b, "row %s\ncould not be read for a minute after the faults stopped\n", l)
@@ -186,6 +192,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	ops := hist.Operations()
 	rep.Operations = len(ops)
 	for _, op := range ops {
+		if op.Err != nil && strings.Contains(op.Err.Error(), "was handed key") && len(rep.Anomalies) < 5 {
+			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("%s %q: %v", map[client.Kind]string{client.KindRead: "read", client.KindMutate: "mutate"}[op.Kind], op.Row, op.Err))
+		}
 		switch {
 		case op.Kind == client.KindRead && op.Err != nil:
 			rep.Reads++

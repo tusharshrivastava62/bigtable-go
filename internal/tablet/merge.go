@@ -62,6 +62,9 @@ func (m *mergeIter) Next() {
 	m.pick()
 }
 
+// source returns the index of the child the current key came from.
+func (m *mergeIter) source() int { return m.cur }
+
 func (m *mergeIter) Valid() bool   { return m.cur >= 0 }
 func (m *mergeIter) Key() []byte   { return m.children[m.cur].Key() }
 func (m *mergeIter) Value() []byte { return m.children[m.cur].Value() }
