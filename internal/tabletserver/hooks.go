@@ -1,6 +1,6 @@
 package tabletserver
 
-// HookBeforeMutate sets a function called while a Mutate request is inside its
+// HookBeforeMutate (for tests) sets a function called while a Mutate request is inside its
 // tablet, before the write is applied.
 func (s *Server) HookBeforeMutate(f func(row string)) { s.hookBeforeMutate = f }
 
