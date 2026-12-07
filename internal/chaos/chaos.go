@@ -23,6 +23,7 @@ import (
 	"github.com/tusharshrivastava62/bigtable-go/internal/faults"
 	"github.com/tusharshrivastava62/bigtable-go/internal/gfs"
 	"github.com/tusharshrivastava62/bigtable-go/internal/linearize"
+	"github.com/tusharshrivastava62/bigtable-go/internal/master"
 	"github.com/tusharshrivastava62/bigtable-go/internal/sstable"
 	"github.com/tusharshrivastava62/bigtable-go/internal/tablet"
 	"github.com/tusharshrivastava62/bigtable-go/internal/tabletserver"
@@ -161,7 +162,12 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}(i, cl)
 	}
 
-	nem := &nemesis{c: c, fc: fc, rng: rand.New(rand.NewSource(cfg.Seed)), cfg: cfg, ctx: ctx, dead: map[*tabletserver.Server]bool{}}
+	sv := newSupervisor(ctx, c, 2)
+	repairStop := make(chan struct{})
+	var repairDone sync.WaitGroup
+	repairDone.Add(1)
+	go func() { defer repairDone.Done(); sv.repair(repairStop, 4) }()
+	nem := &nemesis{c: c, fc: fc, sv: sv, rng: rand.New(rand.NewSource(cfg.Seed)), cfg: cfg, ctx: ctx}
 	nem.run(time.Now().Add(cfg.Duration))
 	close(stop)
 	wg.Wait()
@@ -209,7 +215,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			rep.Ambiguous++
 		}
 	}
-	rep.Nemesis = nem.actions
+	close(repairStop)
+	repairDone.Wait()
+	rep.Nemesis = sv.actions()
 	rep.Faults = map[string]int{}
 	for _, e := range fc.Events() {
 		rep.Faults[e.Kind]++
@@ -255,18 +263,142 @@ func workload(ctx context.Context, cl *client.Client, rng *rand.Rand, id int, cf
 // pad makes values big enough that the tablets flush and split during a run.
 func pad(rng *rand.Rand) string { return strings.Repeat("x", 100+rng.Intn(300)) }
 
-type nemesis struct {
+// supervisor stands in for the cluster manager the paper relies on: it starts
+// a replacement for every tablet server or master that has been killed or has
+// lost its lock service session, since neither rejoins on its own.
+type supervisor struct {
 	c       *cluster.Cluster
-	fc      *faults.Controller
-	rng     *rand.Rand
-	cfg     Config
 	ctx     context.Context
-	actions []string
-	dead    map[*tabletserver.Server]bool
+	masters int
+
+	mu    sync.Mutex
+	deadS map[*tabletserver.Server]bool
+	deadM map[*master.Master]bool
+	notes []string
+}
+
+func newSupervisor(ctx context.Context, c *cluster.Cluster, masters int) *supervisor {
+	return &supervisor{c: c, ctx: ctx, masters: masters,
+		deadS: map[*tabletserver.Server]bool{}, deadM: map[*master.Master]bool{}}
+}
+
+func (sv *supervisor) note(format string, args ...any) {
+	sv.notes = append(sv.notes, fmt.Sprintf(format, args...))
+}
+
+func (sv *supervisor) actions() []string {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	return append([]string(nil), sv.notes...)
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// liveServers returns the servers that have not been killed or lost their lease.
+func (sv *supervisor) liveServers() []*tabletserver.Server {
+	var out []*tabletserver.Server
+	for _, s := range sv.c.Servers {
+		if !sv.deadS[s] && !closed(s.Lost()) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (sv *supervisor) killServer(rng *rand.Rand) {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	live := sv.liveServers()
+	if len(live) == 0 {
+		return
+	}
+	victim := live[rng.Intn(len(live))]
+	sv.note("kill server %s", victim.ID())
+	victim.Crash()
+	sv.deadS[victim] = true
+}
+
+func (sv *supervisor) killMaster() {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	m := sv.c.ActiveMaster()
+	if m == nil {
+		return
+	}
+	sv.note("kill master")
+	m.Crash()
+	sv.deadM[m] = true
+}
+
+// repair replaces what is dead. It runs until stop is closed.
+func (sv *supervisor) repair(stop <-chan struct{}, servers int) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-sv.ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		sv.mu.Lock()
+		for _, s := range sv.c.Servers {
+			if !sv.deadS[s] && closed(s.Lost()) {
+				sv.note("server %s lost its lease", s.ID())
+				s.Crash()
+				sv.deadS[s] = true
+			}
+		}
+		for len(sv.liveServers()) < servers {
+			if _, err := sv.c.StartServer(sv.ctx, serverMod); err != nil {
+				sv.note("replacement server failed to start: %v", err)
+				break
+			}
+			sv.note("started a replacement server")
+		}
+		live := 0
+		for _, m := range sv.c.Masters {
+			if sv.deadM[m] {
+				continue
+			}
+			if closed(m.Lost()) {
+				sv.note("master %s lost its lease", m.ID())
+				m.Crash()
+				sv.deadM[m] = true
+				continue
+			}
+			live++
+		}
+		for ; live < sv.masters; live++ {
+			if _, err := sv.c.StartMaster(sv.ctx, nil); err != nil {
+				sv.note("replacement master failed to start: %v", err)
+				break
+			}
+			sv.note("started a replacement master")
+		}
+		sv.mu.Unlock()
+	}
+}
+
+type nemesis struct {
+	c   *cluster.Cluster
+	fc  *faults.Controller
+	sv  *supervisor
+	rng *rand.Rand
+	cfg Config
+	ctx context.Context
 }
 
 func (n *nemesis) note(format string, args ...any) {
-	n.actions = append(n.actions, fmt.Sprintf(format, args...))
+	n.sv.mu.Lock()
+	n.sv.note(format, args...)
+	n.sv.mu.Unlock()
 }
 
 func (n *nemesis) pause(lo, hi time.Duration) {
@@ -278,9 +410,9 @@ func (n *nemesis) run(until time.Time) {
 		n.pause(150*time.Millisecond, 600*time.Millisecond)
 		switch what := n.cfg.Nemesis[n.rng.Intn(len(n.cfg.Nemesis))]; what {
 		case KillServer:
-			n.killServer()
+			n.sv.killServer(n.rng)
 		case KillMaster:
-			n.killMaster()
+			n.sv.killMaster()
 		case PartitionLock:
 			n.partitionLock()
 		case NetFaults:
@@ -302,46 +434,6 @@ func (n *nemesis) run(until time.Time) {
 }
 
 func serverMod(cfg *tabletserver.Config) { serverConfig(cfg) }
-
-func (n *nemesis) liveServers() []*tabletserver.Server {
-	var out []*tabletserver.Server
-	for _, s := range n.c.Servers {
-		if !n.dead[s] {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// killServer crashes a tablet server and starts another to replace it, so the
-// cluster does not run out of servers.
-func (n *nemesis) killServer() {
-	servers := n.liveServers()
-	if len(servers) == 0 {
-		return
-	}
-	victim := servers[n.rng.Intn(len(servers))]
-	n.note("kill server %s", victim.ID())
-	victim.Crash()
-	n.dead[victim] = true
-	if _, err := n.c.StartServer(n.ctx, serverMod); err != nil {
-		n.note("replacement server failed to start: %v", err)
-	}
-}
-
-// killMaster crashes the active master; a standby takes over, and a new standby
-// is started.
-func (n *nemesis) killMaster() {
-	m := n.c.ActiveMaster()
-	if m == nil {
-		return
-	}
-	n.note("kill master")
-	m.Crash()
-	if _, err := n.c.StartMaster(n.ctx, nil); err != nil {
-		n.note("replacement master failed to start: %v", err)
-	}
-}
 
 // partitionLock isolates one member of the lock service's Raft group for a while.
 func (n *nemesis) partitionLock() {

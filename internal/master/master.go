@@ -187,6 +187,11 @@ func (m *Master) ID() string { return m.id }
 // finished starting up.
 func (m *Master) Active() bool { return m.active.Load() && m.sess != nil && m.sess.Valid() }
 
+// Lost is closed if the master's lock service session expires. The master has
+// then stopped for good: like the paper's, it does not try to rejoin, and a
+// cluster manager is expected to start another.
+func (m *Master) Lost() <-chan struct{} { return m.sess.Expired() }
+
 // WaitActive blocks until the master has become active.
 func (m *Master) WaitActive(ctx context.Context) error {
 	select {
