@@ -5,6 +5,13 @@ changed. Seeds refer to `internal/chaos` (`CHAOS_SEEDS=<n> go test -race
 ./internal/chaos`); a seed fixes the nemesis schedule and the clients'
 operations, not the interleaving, so a replay may not fail the same way.
 
+## Result
+
+With every fix below, 100 consecutive seeds (203 to 302, 8 seconds each, with the
+race detector) passed: 1.1 million operations, no linearizability violation, no
+row unreadable after the faults stopped. Before the fixes about one seed in ten
+failed.
+
 ## 1. A retried write could be applied twice
 
 **Fault:** a response lost after the server applied the write (dropped

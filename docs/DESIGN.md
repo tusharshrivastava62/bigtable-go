@@ -489,3 +489,59 @@ before the kill (around 7,000) is present afterwards.
 assignment waits for the sort; the paper overlaps them. The lock service in the
 process tests is a single node, which loses its state if it stops. Recovery reads a
 dead server's log through the shared directory, which stands in for GFS.
+
+## Breaking it (`faults`, `linearize`, `chaos`; request IDs in `tablet`)
+
+**What is checked.** The paper promises single-row atomicity: reads and writes of
+one row behave as if each happened at one instant between its call and its
+return. `internal/linearize` checks that with Porcupine over the operations the
+clients recorded (`client.History`). Rows are independent, so each row is checked
+on its own. The model covers one column: its state is the latest value or nothing,
+`Set` replaces it, `Increment` adds to it, deletes clear it, and a read must see
+the state. A write that failed with its outcome open (a timeout, a lost response,
+the client giving up) may have taken effect at any moment after it was called, or
+not at all; a write refused before anything was written, and a failed read, are
+left out. A read that returns a cell of another row is a violation by itself.
+
+**Request IDs.** A history with retried blind writes is not linearizable: a value
+can reappear after another client overwrote it. So every mutation carries an ID
+and the tablet records it in a reserved column family, in the same commit-log
+record as the write. A retry finds the record under the row lock and returns the
+original commit timestamp. Because the record is part of the row it survives
+replay, flushes, compactions, splits and moves with no machinery of its own.
+Records older than a window (ten minutes by default) are collected by the
+family's policy. A row delete does not cover them. Increments can now be retried
+like any other write; `NoDedup` turns the IDs off and brings back the paper's
+rule that the client does not retry what it cannot prove safe.
+
+**Faults.** `internal/faults` takes a seed. It wraps the file system (a write cut
+short at a chosen byte, a bit flipped in a read, a slow sync) and puts
+interceptors on client connections (a request dropped before it is sent, a
+response dropped after the server acted on it, a delayed answer). Every
+decision comes from the seed and is logged. The harness takes the wrappers as
+options, so the same tests run with and without them.
+
+**The nemesis.** A run (`internal/chaos`) starts four tablet servers, two masters
+and a three-node Raft lock service, creates a table small enough to split and
+flush within seconds, and runs six clients against nine hot rows (six registers,
+three counters). While they run a nemesis, driven by the seed, kills tablet
+servers and masters, partitions one member of the Raft group for a second or two,
+and turns network and disk faults on and off for a second or so at a time. A
+supervisor plays the cluster manager: a server or master that has died or lost
+its session is replaced, since neither rejoins. When the nemesis stops, faults are
+switched off, every row is read back, and the history is checked. A run fails if
+the history is not linearizable, a row cannot be read for a minute, or a scan
+reports that a source broke its contract.
+
+**Results.** After the fixes in `BUGS.md`, 100 consecutive seeds (1.1 million
+operations, run with the race detector) found no violation. Before them, about
+one seed in ten failed, and the first runs found the bugs listed there. The seed
+fixes the nemesis's schedule and each client's operations; the interleaving is
+the scheduler's, so a failing seed is a starting point, not a replay.
+
+**What it does not cover.** The checker sees one column of a row, not multi-column
+atomicity. Scans are not checked. Faults are injected on the client's connections,
+the shared file system and the Raft group; the master's and tablet servers' own
+connections to each other are not wrapped. The cluster is one process, so a
+"killed" server is one that stopped without flushing or telling the lock
+service, not one that lost its memory.
