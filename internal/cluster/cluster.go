@@ -54,6 +54,11 @@ type Options struct {
 	// tablets itself, which tests of the tablet server and client use to control
 	// exactly where tablets are.
 	NoMaster bool
+	// WrapFS, if set, wraps the shared file system before any server or master
+	// uses it, which is how tests inject disk faults.
+	WrapFS func(gfs.FS) gfs.FS
+	// Client adjusts the options of the cluster's own client.
+	Client func(*client.Options)
 	// Server and Master adjust each tablet server's and master's configuration.
 	Server func(*tabletserver.Config)
 	Master func(*master.Config)
@@ -102,7 +107,11 @@ func Start(ctx context.Context, opts Options) (*Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Cluster{opts: opts, FS: fs, conns: map[string]*grpc.ClientConn{}}
+	var shared gfs.FS = fs
+	if opts.WrapFS != nil {
+		shared = opts.WrapFS(fs)
+	}
+	c := &Cluster{opts: opts, FS: shared, conns: map[string]*grpc.ClientConn{}}
 	if err := c.startLock(); err != nil {
 		c.Close()
 		return nil, err
@@ -113,7 +122,11 @@ func Start(ctx context.Context, opts Options) (*Cluster, error) {
 			return nil, err
 		}
 	}
-	c.Client = client.New(c.Lock, client.Options{})
+	copts := client.Options{}
+	if opts.Client != nil {
+		opts.Client(&copts)
+	}
+	c.Client = client.New(c.Lock, copts)
 	if !opts.NoMaster {
 		n := opts.Masters
 		if n <= 0 {

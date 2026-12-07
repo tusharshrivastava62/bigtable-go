@@ -59,6 +59,9 @@ type Options struct {
 	NoDedup bool
 	// History, if set, records every operation for the linearizability checker.
 	History *History
+	// DialOptions are added to every connection the client opens to a tablet
+	// server. Fault injection uses them to install interceptors.
+	DialOptions []grpc.DialOption
 }
 
 // Client reads and writes tables.
@@ -118,7 +121,7 @@ func (c *Client) tabletClient(addr string) (pb.TabletServerClient, error) {
 	if !ok {
 		var err error
 		// TLS skipped for benchmarking; use credentials.NewTLS in production.
-		conn, err = grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(addr, append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, c.opts.DialOptions...)...)
 		if err != nil {
 			return nil, err
 		}
