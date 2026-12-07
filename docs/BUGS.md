@@ -116,6 +116,27 @@ changed with this fix; no log written before it can be read.
 
 After the fix, chaos seeds 20 to 59 all passed, including the three above.
 
+## 8. A read could return a cell of another row
+
+**Fault:** none. It needs only concurrent writes and reads. Chaos seeds 46 and 60
+failed early in the run, before the nemesis had done anything: a read of one row
+returned a cell of a different row. The scan's lower-bound check later named the
+source: the memtable.
+
+**What happened:** the memtable's skip list is insert-only and read without
+locks. The search for the first row at or after a key walked down the levels and
+then read the successor of its last node once more. If a writer linked a new row
+after that node in between, the new row could sort below the key, and the
+iterator started there. The cell it returned belonged to a row the read had not
+asked for. Writes were never affected.
+
+**Fix:** the search returns the node it compared against the key at the lowest
+level. `TestSeekNeverReturnsAKeyBelowItsTargetWhileRowsAreInserted` fails within
+a few milliseconds without the fix. The scan also keeps its lower-bound check, so
+a source that breaks the contract again produces an error that names the source,
+not a wrong answer. The linearizability checker now treats a cell of another row
+in a read as a violation.
+
 ## Examined, not changed
 
 **A request that outlives its server's lease.** A server can be stopped between

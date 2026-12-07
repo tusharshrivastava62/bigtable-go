@@ -95,12 +95,17 @@ func (m *Memtable) randomHeight() int {
 // findGE returns the first node whose row prefix is >= key, and the node just
 // before it at level 0 (the head if there is none). preds, if non-nil, is
 // filled with the predecessor at every level for insertion.
+//
+// The node returned is the one the search compared against key at level 0, not
+// a fresh read of prev's successor: a writer may link a new row after prev while
+// the search is running, and that row can sort below key.
 func (m *Memtable) findGE(key []byte, preds *[maxHeight]*node) (n, prev *node) {
 	x := m.head
 	for lvl := int(m.height.Load()) - 1; lvl >= 0; lvl-- {
 		for {
 			nx := x.next[lvl].Load()
 			if nx == nil || bytes.Compare(nx.rowEnc, key) >= 0 {
+				n = nx
 				break
 			}
 			x = nx
@@ -109,7 +114,7 @@ func (m *Memtable) findGE(key []byte, preds *[maxHeight]*node) (n, prev *node) {
 			preds[lvl] = x
 		}
 	}
-	return x.next[0].Load(), x
+	return n, x
 }
 
 // Apply atomically applies cells to one row. Every cell's key must belong to

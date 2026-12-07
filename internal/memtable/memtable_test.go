@@ -327,3 +327,49 @@ func TestSkipListUsesMultipleLevels(t *testing.T) {
 		t.Errorf("height = %d after 5000 rows, expected roughly log4(5000)", h)
 	}
 }
+
+// A reader that seeks while a writer inserts rows must start at a key no lower
+// than its target. The search used to read the successor of its last node a
+// second time after the descent, and a row inserted in between, lower than the
+// target, could come back.
+func TestSeekNeverReturnsAKeyBelowItsTargetWhileRowsAreInserted(t *testing.T) {
+	m := New()
+	rows := make([]string, 4000)
+	for i := range rows {
+		rows[i] = fmt.Sprintf("row%06d", (i*7919)%100003) // scattered, so inserts land between existing rows
+	}
+	stop := make(chan struct{})
+	var bad atomic.Value
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				target := cell.RowPrefix(fmt.Sprintf("row%06d", (n*104729+r*31)%100003))
+				it := m.NewIterator()
+				it.Seek(target)
+				if it.Valid() && bytes.Compare(it.Key(), target) < 0 {
+					bad.Store(fmt.Sprintf("Seek(%q) returned %q", target, it.Key()))
+					return
+				}
+			}
+		}(r)
+	}
+	for _, row := range rows {
+		c := cell.Cell{Key: cell.Key{Row: row, Family: "f", Qualifier: "q", Timestamp: 1, Kind: cell.KindPut}, Value: []byte("v")}
+		if err := m.Apply(row, []cell.Cell{c}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if v := bad.Load(); v != nil {
+		t.Fatal(v)
+	}
+}
