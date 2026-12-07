@@ -181,6 +181,7 @@ func runTabletServer(ctx context.Context, args []string) error {
 	listen := fs.String("listen", "127.0.0.1:0", "address the server serves on")
 	ttl := fs.Duration("ttl", 3*time.Second, "lock service session lease")
 	memtable := fs.Int64("memtable-bytes", 0, "memtable size that triggers a flush (default 4MB)")
+	blockCache := fs.Int64("block-cache-bytes", 0, "memory for the SSTable block cache (default off)")
 	split := fs.Int64("split-bytes", 0, "split a tablet when its own SSTables reach this size (0 = never)")
 	segment := fs.Int64("log-segment-bytes", 0, "commit log segment size (default 64MB)")
 	fs.Parse(args)
@@ -196,7 +197,7 @@ func runTabletServer(ctx context.Context, args []string) error {
 	}
 	s, err := tabletserver.New(tabletserver.Config{
 		ID: *id, ListenAddr: *listen, FS: files, Lock: lock, SessionTTL: *ttl,
-		MemtableBytes: *memtable, SplitBytes: *split,
+		MemtableBytes: *memtable, BlockCacheBytes: *blockCache, SplitBytes: *split,
 		CommitLog: commitlog.Options{SegmentSize: *segment},
 	})
 	if err != nil {

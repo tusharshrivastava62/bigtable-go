@@ -90,6 +90,9 @@ type Options struct {
 	// Policy chooses compactions when AutoCompact is set.
 	Policy      Policy
 	AutoCompact bool
+	// BlockCache, if set, holds recently read SSTable blocks. Share one among
+	// tablets to bound a server's cache memory.
+	BlockCache *sstable.BlockCache
 	// Now supplies the clock for timestamps and age-based collection.
 	Now func() time.Time
 	// DedupWindow is how long the record of an applied mutation is kept. A client
@@ -105,6 +108,10 @@ type Stats struct {
 	MergeCompacts   atomic.Int64
 	MajorCompacts   atomic.Int64
 	ReplayedRecords atomic.Int64
+	// CompactionBytes is the size of every SSTable written by a compaction of any
+	// kind, which divided by the bytes written to the tablet is its write
+	// amplification.
+	CompactionBytes atomic.Int64
 	// Duplicates counts retried mutations recognized and not applied again.
 	Duplicates atomic.Int64
 	// SSTable activity of files since replaced by compactions.
@@ -337,6 +344,7 @@ func (t *Tablet) openSSTable(name string) (*sstFile, error) {
 		rf.Close()
 		return nil, err
 	}
+	r.UseCache(t.opts.BlockCache)
 	f := &sstFile{name: name, r: r, t: t}
 	f.refs.Store(1)
 	return f, nil

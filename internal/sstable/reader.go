@@ -35,6 +35,8 @@ type Reader struct {
 	smallest []byte
 	bloom    *bloomFilter
 	entries  uint64
+	cache    *BlockCache
+	cacheID  uint64
 	Stats    Stats
 }
 
@@ -226,9 +228,29 @@ func (r *Reader) MayContainColumn(row, family, qualifier string) bool {
 	)
 }
 
+// UseCache makes the reader keep its data blocks in c. Call it before the
+// reader is shared.
+func (r *Reader) UseCache(c *BlockCache) {
+	r.cache = c
+	if c != nil {
+		r.cacheID = c.nextID.Add(1)
+	}
+}
+
+// readBlock returns data block i. BlockReads counts reads from the file, so a
+// cache hit does not count.
 func (r *Reader) readBlock(i int) ([]byte, error) {
+	if r.cache != nil {
+		if b, ok := r.cache.get(blockKey{r.cacheID, i}); ok {
+			return b, nil
+		}
+	}
 	r.Stats.BlockReads.Add(1)
-	return r.readChecked(r.index[i].offset, r.index[i].length)
+	b, err := r.readChecked(r.index[i].offset, r.index[i].length)
+	if err == nil && r.cache != nil {
+		r.cache.put(blockKey{r.cacheID, i}, b)
+	}
+	return b, err
 }
 
 // Iterator implements cell.Iterator over an SSTable.

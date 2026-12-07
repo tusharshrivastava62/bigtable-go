@@ -52,6 +52,9 @@ type Config struct {
 	SessionTTL time.Duration
 
 	MemtableBytes int64
+	// BlockCacheBytes is the memory shared by all of this server's tablets for
+	// recently read SSTable blocks. Zero disables the cache.
+	BlockCacheBytes int64
 	// DedupWindow is how long a tablet remembers an applied mutation's ID, so that
 	// a retry within it is not applied again. Default 10 minutes.
 	DedupWindow time.Duration
@@ -76,6 +79,7 @@ type TabletInfo struct {
 
 // Server is a tablet server.
 type Server struct {
+	cache  *sstable.BlockCache
 	cfg    Config
 	id     string
 	addr   string
@@ -140,8 +144,13 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MemtableBytes <= 0 {
 		cfg.MemtableBytes = tablet.DefaultMemtableBytes
 	}
+	var cache *sstable.BlockCache
+	if cfg.BlockCacheBytes > 0 {
+		cache = sstable.NewBlockCache(cfg.BlockCacheBytes)
+	}
 	return &Server{
-		cfg: cfg, tablets: map[string][]*served{}, schemas: map[string]map[string]tablet.FamilyPolicy{},
+		cache: cache,
+		cfg:   cfg, tablets: map[string][]*served{}, schemas: map[string]map[string]tablet.FamilyPolicy{},
 		lost: make(chan struct{}), quit: make(chan struct{}),
 	}, nil
 }
@@ -508,7 +517,7 @@ func (s *Server) assignLocked(ctx context.Context, r *pb.TabletRange) error {
 		Table: r.Table, StartRow: r.StartRow, EndRow: r.EndRow,
 		FS: s.cfg.FS, Dir: tabletDir(r.Table, r.StartRow, r.EndRow), Store: store, Log: s.log,
 		Families: fams, MemtableBytes: s.cfg.MemtableBytes, SSTable: s.cfg.SSTable,
-		Policy: s.cfg.Policy, AutoCompact: !s.cfg.NoAutoCompact, DedupWindow: s.cfg.DedupWindow,
+		Policy: s.cfg.Policy, AutoCompact: !s.cfg.NoAutoCompact, DedupWindow: s.cfg.DedupWindow, BlockCache: s.cache,
 	})
 	if err != nil {
 		return err
