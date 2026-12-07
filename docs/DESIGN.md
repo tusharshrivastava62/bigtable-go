@@ -545,3 +545,104 @@ the shared file system and the Raft group; the master's and tablet servers' own
 connections to each other are not wrapped. The cluster is one process, so a
 "killed" server is one that stopped without flushing or telling the lock
 service, not one that lost its memory.
+
+## Enhancements (`lockservice`, `tablet`, `sstable`; Sections 4, 5.4, 6)
+
+Three measured comparisons. Every number below came from one 4-core virtual
+machine with a local SSD, one run each, so read them for their ratios and not
+their absolute values. The harnesses are in the repository and print these tables.
+
+### Lock service: single node against Raft
+
+`go test ./internal/lockservice -run xxx -bench Compare -benchtime 2s -cpu 1`
+runs Put, Get and KeepAlive against three deployments: the single-node store,
+three replicas in one process with an in-memory transport and log, and three
+replicas over loopback TCP with the Raft log in BoltDB, so each commit waits for
+an fsync. `p1` is one caller; `p16` is 16 callers per CPU (64 goroutines).
+Cost per operation, so lower is better; at `p16` the figure is wall time divided
+by operations, that is, the inverse of throughput.
+
+| deployment | op | p1 | p16 |
+|---|---|---|---|
+| single node | put | 0.66 µs | 0.59 µs |
+| single node | get | 0.21 µs | 0.19 µs |
+| single node | keep-alive | 0.13 µs | 0.14 µs |
+| 3 replicas, in-memory | put | 58.8 µs | 23.6 µs |
+| 3 replicas, in-memory | get | 18.6 µs | 16.6 µs |
+| 3 replicas, in-memory | keep-alive | 44.0 µs | 20.8 µs |
+| 3 replicas, TCP, BoltDB | put | 1,302 µs | 260 µs |
+| 3 replicas, TCP, BoltDB | get | 17.8 µs | 11.3 µs |
+| 3 replicas, TCP, BoltDB | keep-alive | 1,346 µs | 267 µs |
+
+What follows from it. A replicated write costs one fsync round: about 1.3 ms
+alone, about 0.26 ms per operation when callers overlap, because Raft batches
+concurrent proposals into one log write. A read costs about 18 µs in every
+replicated deployment, since it confirms leadership with a quorum before
+answering and writes nothing. Keep-alives cost the same as writes, which is the
+price of the divergence recorded earlier (keep-alives are log entries here;
+Chubby serves them from the master's memory). With the default 3 second lease
+and a keep-alive every second, a cluster of 1,000 servers adds about 1,000
+log writes per second, within what 64 overlapping callers reach (about 3,800 per
+second here), but it would be the first cost to remove: letting the leader
+extend leases in memory and write only grants and expiries would take it out of
+the log, at the price of a lease the next leader has to re-grant in full after
+an election, which the takeover entry already does.
+
+### Compaction strategies
+
+`PaperPolicy` is Section 5.4: flush when the memtable fills, merge the newest
+few SSTables when too many pile up. Two policies were added behind the same
+interface: `SizeTieredPolicy`, which merges runs of neighbouring SSTables whose
+sizes are within a ratio of each other, and `FlushOnlyPolicy`, which never
+merges and serves as the bound. To allow a merge of SSTables that are not the
+newest, `MergingCompaction` now leaves the memtable out when its run does not
+start at the newest SSTable (it used to refuse). Reads and deletions behave the
+same (`TestPoliciesPreserveWhatWasWritten` runs a model of 4,000 writes,
+overwrites and row deletes under each).
+
+The workload: 240,000 single-cell writes of 100-byte values to 40,000 keys
+chosen uniformly (so each key is overwritten about six times), a 256 KB
+memtable, 4 KB blocks, then 20,000 random point reads.
+`COMPARE_COMPACTION=1 go test ./internal/tablet -run CompareCompactionPolicies -v`.
+
+| policy | SSTables at end (max during) | write amplification | blocks read per get | disk / live data |
+|---|---|---|---|---|
+| flush only | 217 (216) | 1.19 | 8.29 | 7.11 |
+| paper: merge newest 4 above 8 | 6 (9) | 12.97 | 1.22 | 1.36 |
+| paper: merge newest 2 above 2 | 2 (3) | 36.78 | 1.07 | 1.23 |
+| size-tiered: 4 of similar size | 8 (11) | 3.72 | 3.19 | 3.65 |
+| size-tiered: 8 of similar size | 6 (16) | 2.75 | 3.22 | 3.71 |
+
+Write amplification is bytes written to SSTables by every compaction divided by
+bytes handed to the tablet. The paper's policy always merges the newest
+SSTables, and after the first merge those include the large merged one, so the
+big table is rewritten again on every later merge. Size-tiered merging rewrites
+a byte about once per tier: 3.5 to 4.7 times less writing for 2.6 times the
+blocks read per get and 2.7 times the disk space, because overwritten versions
+survive until their tier is merged. Block reads are below the SSTable count
+because the Bloom filters rule out most tables. Neither is better in general;
+a write-heavy tablet with cold reads would choose size-tiered, a read-heavy one
+the paper's. The default stays the paper's.
+
+### Block cache
+
+`sstable.BlockCache` (Section 6, caching for read performance) keeps recently
+read data blocks, split into 16 locked LRU shards, shared by every SSTable of a
+server (`BlockCacheBytes`, `-block-cache-bytes`; off by default). A cache hit is
+not counted as a block read. Cached blocks are shared, which is safe because the
+tablet copies every value it returns. 100,000 rows in one SSTable, 200,000 reads
+with a Zipf (s=1.2) key distribution:
+
+| cache | file reads per get | hit rate | µs per get |
+|---|---|---|---|
+| none | 1.014 | - | 3.9 |
+| 1 MB | 0.098 | 89.0% | 1.9 |
+| 8 MB | 0.020 | 96.6% | 1.6 |
+| 64 MB | 0.014 | 97.1% | 2.3 |
+
+The file system's own page cache was warm in this run, so the time saved is the
+cost of the read and checksum, not of the disk; on a cold disk the saving is
+larger. The 64 MB figure is slower than 8 MB with the same hit rate, which this
+run did not explain (noise at this scale, or the cost of a larger heap; one run).
+A cache of this kind does not hold the blocks of an SSTable after a compaction
+replaces it, other than until they age out.
