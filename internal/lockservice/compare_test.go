@@ -2,70 +2,18 @@ package lockservice
 
 import (
 	"fmt"
-	"net"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/hashicorp/raft"
 )
 
-// freeAddrs reserves n loopback addresses.
-func freeAddrs(tb testing.TB, n int) []string {
-	tb.Helper()
-	var ls []net.Listener
-	var out []string
-	for i := 0; i < n; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			tb.Fatal(err)
-		}
-		ls = append(ls, l)
-		out = append(out, l.Addr().String())
+func durable(b *testing.B) Store {
+	c, err := NewDurableCluster(b.TempDir(), 3)
+	if err != nil {
+		b.Fatal(err)
 	}
-	for _, l := range ls {
-		l.Close()
-	}
-	return out
-}
-
-// tcpCluster starts three replicas that talk over loopback TCP and keep their
-// Raft log in BoltDB under dir, so every commit waits for an fsync.
-func tcpCluster(tb testing.TB, dir string) Store {
-	tb.Helper()
-	addrs := freeAddrs(tb, 3)
-	var servers []raft.Server
-	for i, a := range addrs {
-		servers = append(servers, raft.Server{ID: raft.ServerID(fmt.Sprintf("n%d", i)), Address: raft.ServerAddress(a)})
-	}
-	var nodes []*RaftNode
-	for i, a := range addrs {
-		d := filepath.Join(dir, fmt.Sprintf("n%d", i))
-		if err := mkdir(d); err != nil {
-			tb.Fatal(err)
-		}
-		n, err := NewRaftNode(NodeConfig{
-			ID: fmt.Sprintf("n%d", i), Addr: raft.ServerAddress(a), BindAddr: a, DataDir: d, Bootstrap: servers,
-		})
-		if err != nil {
-			tb.Fatal(err)
-		}
-		tb.Cleanup(func() { n.Close() })
-		nodes = append(nodes, n)
-	}
-	c := NewClusterClient(func() []*RaftNode { return nodes })
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := c.Put(bg(), "/warm", []byte("x"), PutOptions{}); err == nil {
-			return c
-		}
-		if time.Now().After(deadline) {
-			tb.Fatal("no leader")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	b.Cleanup(c.Close)
+	return c.Client()
 }
 
 func compareStores(b *testing.B) map[string]Store {
@@ -82,7 +30,7 @@ func compareStores(b *testing.B) map[string]Store {
 	return map[string]Store{
 		"local":          local,
 		"raft3-inmem":    mem.Client(),
-		"raft3-tcp-bolt": tcpCluster(b, b.TempDir()),
+		"raft3-tcp-bolt": durable(b),
 	}
 }
 
@@ -132,5 +80,3 @@ func BenchmarkCompare(b *testing.B) {
 		}
 	}
 }
-
-func mkdir(d string) error { return os.MkdirAll(d, 0o755) }

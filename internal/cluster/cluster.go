@@ -46,7 +46,11 @@ type Options struct {
 	// LockOverGRPC reaches the lock service through its gRPC front, as separate
 	// processes would, instead of in-process.
 	LockOverGRPC bool
-	SessionTTL   time.Duration
+	// LockDir, with LockNodes above 1, runs the lock service as separate Raft
+	// replicas over loopback TCP with their logs on disk under this directory
+	// (each commit waits for an fsync), instead of in memory.
+	LockDir    string
+	SessionTTL time.Duration
 	// Masters is how many masters to start; one becomes active and the others
 	// wait. Default 1.
 	Masters int
@@ -82,6 +86,7 @@ type Cluster struct {
 
 	local    *lockservice.LocalStore
 	raft     *lockservice.InmemCluster
+	durable  *lockservice.DurableCluster
 	grpcSrvs []*grpc.Server
 
 	mu      sync.Mutex
@@ -203,6 +208,14 @@ func (c *Cluster) startLock() error {
 	if c.opts.LockNodes == 1 {
 		c.local = lockservice.NewLocalStore(lockservice.LocalOptions{})
 		backends = []lockservice.Store{c.local}
+	} else if c.opts.LockDir != "" {
+		dc, err := lockservice.NewDurableCluster(c.opts.LockDir, c.opts.LockNodes)
+		if err != nil {
+			return err
+		}
+		c.durable = dc
+		c.Lock = dc.Client()
+		return nil
 	} else {
 		rc, err := lockservice.NewInmemCluster(c.opts.LockNodes, lockservice.ClusterOptions{})
 		if err != nil {
@@ -325,6 +338,9 @@ func (c *Cluster) teardown(stop func(*tabletserver.Server)) {
 	}
 	for _, srv := range c.grpcSrvs {
 		srv.Stop()
+	}
+	if c.durable != nil {
+		c.durable.Close()
 	}
 	if c.raft != nil {
 		c.raft.Close()
