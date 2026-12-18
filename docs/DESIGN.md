@@ -646,3 +646,103 @@ larger. The 64 MB figure is slower than 8 MB with the same hit rate, which this
 run did not explain (noise at this scale, or the cost of a larger heap; one run).
 A cache of this kind does not hold the blocks of an SSTable after a compaction
 replaces it, other than until they age out.
+
+## Benchmarks (`internal/bench`, `cmd/bench`; Section 7)
+
+`make bench` starts a cluster in one process (three tablet servers, a master, a
+three-replica Raft lock service over TCP with its log in BoltDB), loads a table of
+50,000 rows with 1,000-byte values split into six tablets, and runs the workloads
+below with 32 concurrent clients. Commits are fsynced. Every run writes a JSON
+report with the machine, the configuration and the commit to `bench/`. Four
+reports are kept: `results.json` (this configuration), `results-nosync.json` (the
+commit log's fsync off), `results-cache.json` (a 64 MB block cache per server;
+the table is 50 MB, so reads are served from memory) and `results-1server.json`.
+
+The numbers below are from one run each on a 4-core 2.3 GHz Xeon virtual machine
+with a local SSD. The load generator, the three servers, the master and the lock
+service share those four cores and one Go process, so these are not the paper's
+numbers and are not comparable to them: the paper's tablet servers had their own
+machines and read GFS over a network. Read the ratios, not the absolute values, and
+treat differences under about 15% as noise (the same workload varied by that much
+between runs). With one process the number of servers does not scale throughput
+(see the last table).
+
+### Workloads of Section 7
+
+Operations per second, with latency in milliseconds (p50, p99). Scan counts rows.
+
+| workload | fsync on | p50, p99 | fsync off | 64 MB cache |
+|---|---|---|---|---|
+| sequential write | 22,177 | 1.15, 5.6 | 56,400 | 20,401 |
+| random write | 19,865 | 1.33, 6.6 | 40,039 | 22,093 |
+| sequential read | 32,407 | 0.57, 4.5 | 38,786 | 67,576 |
+| random read | 32,288 | 0.63, 4.4 | 33,306 | 69,984 |
+| scan | 634,057 | 76 per 1,560 rows | 693,932 | 802,270 |
+
+Writes cost one fsync per group of concurrent commits, and fsync is the whole
+difference between the two write columns (2.5x for sequential, 2.0x for random).
+Reads are not affected by it. The cache doubles read throughput and halves p50,
+on a table small enough to fit. Random and sequential reads cost about the same because each is an independent
+point read; nothing carries over from one to the next except what the operating
+system or the block cache holds. Scans do not pay a round trip per row.
+
+### YCSB
+
+Workloads over 50,000 rows with Zipfian key choice (exponent 1.01, the smallest
+Go's generator accepts; YCSB's is 0.99), one 1 KB cell per row, each run on a freshly
+loaded table for 10 seconds. A is 50% reads and 50% updates, B is 95% reads, F is 50%
+reads and 50% read-modify-write, which is a read followed by `MutateIf` on the
+timestamp read, retried with randomized backoff when another writer got there
+first. Latency in milliseconds, p50 / p99 / p99.9.
+
+| workload | operations/s | read | update or read-modify-write |
+|---|---|---|---|
+| A | 11,755 | 1.4 / 8.5 / 11.2 | 2.7 / 10.9 / 15.2 |
+| B | 18,961 | 1.1 / 6.0 / 8.1 | 1.6 / 15.9 / 29.4 |
+| F | 4,616 | 1.7 / 9.3 / 13.9 | 6.3 / 142 / 331 |
+| A, 64 MB cache | 25,733 | 0.6 / 2.5 / 5.9 | 1.5 / 7.9 / 12.2 |
+| B, 64 MB cache | 44,538 | 0.65 / 2.3 / 5.1 | 0.9 / 5.1 / 7.6 |
+| F, 64 MB cache | 11,364 | 0.6 / 2.5 / 5.8 | 1.9 / 85 / 224 |
+
+Workload F is slow for the reason the hot key makes it slow: about a tenth of the
+requests go to one row, so a read-modify-write often loses the race (12,783 lost
+races among about 23,000 read-modify-writes, and 35,874 among about 57,000 with the
+cache, where operations are faster and collide more) and the tail is a run of
+retries. The
+check-and-write itself is atomic in the tablet (`MutateIf`), so the counter
+tests in `internal/cluster` get an exact total from eight writers contending for
+one cell; only the throughput of a contended row is limited. This benchmark found
+bug 9 in `docs/BUGS.md`, which cost 20x on this workload before it was fixed.
+
+### Recovery
+
+Three servers, 256 MB memtables (so the loaded data is still in the commit log),
+kill one server with `Crash`, and read a row from each of its tablets until every
+read succeeds. Times are milliseconds from the crash.
+
+| rows loaded | tablets lost | master notices | sort | assign | replay | all readable | records replayed |
+|---|---|---|---|---|---|---|---|
+| 20,000 | 3 | 2,913 | 34 | 31 | 30 | 3,068 | 6,666 |
+| 80,000 | 3 | 2,366 | 166 | 82 | 81 | 2,827 | 40,001 |
+
+Recovery is dominated by noticing the failure. The master acts when the dead
+server's three-second lease runs out, which took 2.4 to 2.9 seconds from the crash
+(the last keep-alive came before it). Once it acts, sorting the dead server's log,
+assigning the tablets and replaying their records takes under a quarter of a second
+for 40,000 records. Sort, assign and replay are each the longest over the lost
+tablets, and assign includes the replay.
+
+### One server against three
+
+| workload | 1 server | 3 servers |
+|---|---|---|
+| sequential write | 25,060 | 22,177 |
+| random write | 20,167 | 19,865 |
+| sequential read | 27,468 | 32,407 |
+| random read | 25,761 | 32,288 |
+| scan (rows/s) | 514,420 | 634,057 |
+
+Three servers on four shared cores do not scale, which is expected: the extra
+servers add processes, not CPUs. The paper's scaling figure (Section 7) needs
+separate machines, which this repository does not have; no claim about scaling
+is made.

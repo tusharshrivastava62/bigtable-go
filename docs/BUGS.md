@@ -144,6 +144,46 @@ a source that breaks the contract again produces an error that names the source,
 not a wrong answer. The linearizability checker now treats a cell of another row
 in a read as a violation.
 
+## 9. The cost of a read or a write grew with the writes to its row
+
+**Fault:** none; found by the YCSB benchmark (`internal/bench`). With keys chosen
+by a Zipfian distribution, the one with the most traffic took about a tenth of
+all requests. Workload F ran at about 200 operations a second with read-modify-write
+latencies of 7 to 11 seconds at the 99.9th percentile, and workload B, 95% reads,
+ran slower than random reads.
+
+**What happened:** a row that is written often holds thousands of keys: every
+version written since the memtable was last flushed, and one request marker per
+mutation (bug 1) for ten minutes. A read decoded every key of the row to find the
+newest version of the column it wanted, and the check for a repeated request
+decoded them all again to find its own marker. Each write to the row also copied the
+row's whole list of keys in the memtable.
+
+**Fix:** a read moves past what it cannot use with a seek instead of decoding it:
+past the markers, past the old versions of a column once its version limit is met,
+and to the next column it asked for. A seek positions every source again, so a read
+steps over a few keys first and seeks only after eight. Skipping inside a row
+exposed a second fault, below. A read of a row with 3,000 versions and 3,000 markers
+now makes 53 allocations (`TestReadsOfAHotRowDoNotWalkItsMarkers`); a randomized test
+compares every skipping read with a full read filtered by hand
+(`TestSkippingReadsMatchAFullRead`). YCSB F went from about 200 to about 4,600
+operations a second. The copy a write makes of its row's key list is still there;
+it is bounded by the memtable size, because a flush empties the list.
+
+**The second fault.** The memtable's iterator takes a snapshot of a row when it
+reaches it, which is what makes a read of a row atomic (Section 3). A seek inside
+the row looked the row up again and could find a later write of it, so a read could
+return one column from before a write and the next from after it. That was caught
+at once by `TestRowAtomicityAcrossFlushes` (1,888 torn reads). The iterator now
+answers a seek inside its row from the snapshot it already holds, and keeps a row
+absent that was absent when it first looked: a row first written after the read
+began would otherwise appear in the middle of it.
+
+**The third.** My first version skipped a single marker with a seek as well, which
+made a table scan about ten times slower (50,000 rows a second against 600,000),
+because every row carries one marker and each seek positions every SSTable again. The
+benchmark showed it within one run; the read now steps before it seeks.
+
 ## Examined, not changed
 
 **A request that outlives its server's lease.** A server can be stopped between
