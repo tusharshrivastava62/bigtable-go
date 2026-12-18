@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/tusharshrivastava62/bigtable-go/internal/cell"
@@ -12,13 +13,23 @@ import (
 // Reads move past old versions, request markers and unwanted columns with
 // seeks. Whatever they skip, the answer must be what reading everything and
 // filtering by hand gives, with deletes, versions, markers and flushes mixed.
-func TestSkippingReadsMatchAFullRead(t *testing.T) {
+func TestSkippingReadsMatchAFullRead(t *testing.T) { checkSkippingReads(t, 3, 1500) }
+
+// FuzzSkippingReads runs the same check over generated histories.
+func FuzzSkippingReads(f *testing.F) {
+	f.Add(int64(3), uint16(300))
+	f.Add(int64(77), uint16(900))
+	f.Fuzz(func(t *testing.T, seed int64, ops uint16) { checkSkippingReads(t, seed, int(ops%1200)+1) })
+}
+
+func checkSkippingReads(t *testing.T, seed int64, ops int) {
 	e := newEnv(t, nil)
-	rng := rand.New(rand.NewSource(3))
+	history := map[string][]string{}
+	rng := rand.New(rand.NewSource(seed))
 	fams := []string{"f", "g", "anchor"}
 	quals := []string{"", "a", "b", "c", "d", "e"}
 	rows := []string{"r1", "r2", "r3"}
-	for i := 0; i < 1500; i++ {
+	for i := 0; i < ops; i++ {
 		row := rows[rng.Intn(len(rows))]
 		fam, q := fams[rng.Intn(len(fams))], quals[rng.Intn(len(quals))]
 		var m Mutation
@@ -32,6 +43,7 @@ func TestSkippingReadsMatchAFullRead(t *testing.T) {
 		default:
 			m = Set(fam, q, []byte(fmt.Sprint(i)))
 		}
+		history[row] = append(history[row], fmt.Sprintf("%d: %s %s:%s", i, [...]string{"set", "delrow", "delfam", "delcol"}[kindOf(m)], fam, q))
 		if rng.Intn(2) == 0 {
 			if _, _, err := e.tab.MutateWithID(row, []Mutation{m}, fmt.Sprintf("req-%d", i)); err != nil {
 				t.Fatal(err)
@@ -39,7 +51,7 @@ func TestSkippingReadsMatchAFullRead(t *testing.T) {
 		} else {
 			e.mutate(row, m)
 		}
-		if i%250 == 249 {
+		if i%250 == 249 || i%97 == 96 {
 			if err := e.tab.MinorCompaction(); err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +83,7 @@ func TestSkippingReadsMatchAFullRead(t *testing.T) {
 				}
 				want := filterByHand(all, cols, mv)
 				if dump(got) != dump(want) {
-					t.Fatalf("row %s versions %d filter %d:\n got %s\nwant %s", row, mv, fi, dump(got), dump(want))
+					t.Fatalf("row %s versions %d filter %d:\n got %s\nwant %s\nfull: %s\nops on the row:\n%s", row, mv, fi, dump(got), dump(want), dump(all), strings.Join(history[row], "\n"))
 				}
 			}
 		}
@@ -135,4 +147,16 @@ func TestReadsOfAHotRowDoNotWalkItsMarkers(t *testing.T) {
 		t.Errorf("a read of the hot row made %.0f allocations", allocs)
 	}
 	t.Logf("%.0f allocations per read of a row with %d versions and %d markers", allocs, n, n)
+}
+
+func kindOf(m Mutation) int {
+	switch m.Op {
+	case OpDeleteRow:
+		return 1
+	case OpDeleteFamily:
+		return 2
+	case OpDeleteColumn:
+		return 3
+	}
+	return 0
 }

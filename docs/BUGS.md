@@ -184,6 +184,17 @@ made a table scan about ten times slower (50,000 rows a second against 600,000),
 because every row carries one marker and each seek positions every SSTable again. The
 benchmark showed it within one run; the read now steps before it seeks.
 
+**The fourth.** A fuzz test of the skipping read (`FuzzSkippingReads`) found that
+it could seek over a family deletion. A deletion of a whole family is stored under
+the empty qualifier, ordered among that column's versions by timestamp, so it can
+sit after newer cells of the empty qualifier. A read of a named column in the
+family seeks past the empty qualifier to reach it, and a read that had reached its
+version limit in the empty qualifier seeks to the end of that column; either one
+skipped a deletion that hides the column asked for, and the read returned a cell
+that had been deleted. The read now steps through the empty qualifier instead of
+seeking over it. The failing history is kept in
+`internal/tablet/testdata/fuzz/FuzzSkippingReads`, and CI runs the fuzz target.
+
 ## Examined, not changed
 
 **A request that outlives its server's lease.** A server can be stopped between

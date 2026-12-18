@@ -60,6 +60,13 @@ var (
 // keep only the last n versions of a cell, and/or only versions newer than a
 // maximum age. Zero values disable the setting. Collection happens during
 // compaction, and reads hide what would be collected.
+//
+// TODO(Section 6, Locality groups): the paper groups several column families into
+// a locality group and gives each group its own SSTable per tablet, with its own
+// compression and an option to keep it in memory. Here every family of a tablet
+// shares its SSTables, so a read of one family reads blocks that also hold the
+// others. A group would be a field of the family's declaration and the compaction
+// code would write one SSTable per group.
 type FamilyPolicy struct {
 	MaxVersions int
 	MaxAge      time.Duration
@@ -651,6 +658,12 @@ func (t *Tablet) release(v *version) {
 
 // Read returns the live cells of one row, ordered by column and then newest
 // version first (Section 2).
+//
+// TODO(Section 6, Caching for read performance): the paper's Scan Cache holds
+// the key-value pairs this call returns, for applications that read the same
+// data repeatedly, in front of the block cache (sstable.BlockCache) that holds
+// SSTable blocks. It would sit here, keyed by row and read options, and be
+// dropped for a row when that row is written. There is no Scan Cache.
 func (t *Tablet) Read(row string, opts ReadOptions) ([]cell.Cell, error) {
 	if t.closed.Load() {
 		return nil, ErrClosed
@@ -763,8 +776,12 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 			it.Next()
 			continue
 		}
+		// A family deletion is stored under the empty qualifier, among that
+		// column's versions by timestamp, and it hides every column of the
+		// family. Nothing may seek over the empty qualifier before it has been
+		// read through, or a deletion further down it is never seen.
 		if !opts.matchesColumn(k.Family, k.Qualifier) {
-			if unwanted++; unwanted >= nextSeekAt {
+			if unwanted++; unwanted >= nextSeekAt && k.Qualifier != "" {
 				skipTo, unwanted = opts.nextWanted(k), 0
 			} else {
 				it.Next()
@@ -788,7 +805,7 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 			colCount, overLimit = 0, 0
 		}
 		if colCount >= maxV {
-			if overLimit++; overLimit >= nextSeekAt {
+			if overLimit++; overLimit >= nextSeekAt && k.Qualifier != "" {
 				skipTo = cell.ColumnEnd(k.Row, k.Family, k.Qualifier)
 			} else {
 				it.Next()

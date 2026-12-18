@@ -33,3 +33,5 @@ jobs:
         run: go test ./internal/sstable -run '^$' -fuzz FuzzOpen -fuzztime 15s -fuzzminimizetime 0
       - name: commit log decoder
         run: go test ./internal/commitlog -run '^$' -fuzz FuzzDecodeFrame -fuzztime 15s -fuzzminimizetime 0
+      - name: skipping reads
+        run: go test ./internal/tablet -run '^$' -fuzz FuzzSkippingReads -fuzztime 15s -fuzzminimizetime 0
