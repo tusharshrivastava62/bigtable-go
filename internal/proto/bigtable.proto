@@ -126,6 +126,17 @@ message MutateRequest {
   // that has already applied a mutation with this ID to the row returns the
   // original result instead of applying it again. Empty means no protection.
   string request_id = 4;
+  // If set, the mutations are applied only when every check holds, atomically
+  // with the read of the cells checked.
+  repeated Check checks = 5;
+}
+
+// Check holds when the newest live cell of the column has exactly this
+// timestamp. A timestamp of zero holds when the column has no live cell.
+message Check {
+  string family = 1;
+  string qualifier = 2;
+  int64 timestamp_micros = 3;
 }
 
 message MutateResponse {
@@ -133,6 +144,8 @@ message MutateResponse {
   int64 commit_timestamp_micros = 1;
   // The request had already been applied; nothing was written this time.
   bool duplicate = 2;
+  // False only when the request had checks and one of them did not hold.
+  bool applied = 3;
 }
 
 // ScanRangeRequest scans rows in [start_row, end_row). An empty end_row means

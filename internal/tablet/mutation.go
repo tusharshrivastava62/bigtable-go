@@ -91,3 +91,11 @@ func DecodeCounter(b []byte) (int64, error) {
 	}
 	return int64(binary.BigEndian.Uint64(b)), nil
 }
+
+// Check is a precondition on one column: it holds when the newest live cell of
+// the column has exactly Timestamp, or, with a zero Timestamp, when the column
+// has no live cell.
+type Check struct {
+	Family, Qualifier string
+	Timestamp         int64
+}

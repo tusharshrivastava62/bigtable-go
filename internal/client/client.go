@@ -329,12 +329,30 @@ func definiteFailure(err error) bool {
 // histID gives each client a small integer for the history.
 func (c *Client) histID() int { return c.hid }
 
+// MutateIf applies muts only if every check holds (Section 3: single-row
+// transactions). It reports whether they were applied. A check compares a
+// column's newest timestamp, so a read-modify-write is: read the cell, compute
+// the new value, MutateIf with a check on the timestamp read, and start again
+// if it was not applied. The call is retried like Mutate; a retry of a request
+// that was applied reports applied.
+func (c *Client) MutateIf(ctx context.Context, table, row string, checks []tablet.Check, muts []tablet.Mutation) (ts int64, applied bool, err error) {
+	return c.mutateChecked(ctx, table, row, checks, muts)
+}
+
 func (c *Client) mutate(ctx context.Context, table, row string, muts []tablet.Mutation) (int64, error) {
+	ts, _, err := c.mutateChecked(ctx, table, row, nil, muts)
+	return ts, err
+}
+
+func (c *Client) mutateChecked(ctx context.Context, table, row string, checks []tablet.Check, muts []tablet.Mutation) (int64, bool, error) {
 	req := &pb.MutateRequest{Table: table, Row: row}
+	for _, k := range checks {
+		req.Checks = append(req.Checks, &pb.Check{Family: k.Family, Qualifier: k.Qualifier, TimestampMicros: k.Timestamp})
+	}
 	for _, m := range muts {
 		pm, err := wire.MutationToProto(m)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		req.Mutations = append(req.Mutations, pm)
 	}
@@ -346,15 +364,16 @@ func (c *Client) mutate(ctx context.Context, table, row string, muts []tablet.Mu
 		safe = true
 	}
 	var ts int64
+	applied := true
 	err := c.withTablet(ctx, table, row, safe, func(ctx context.Context, tc pb.TabletServerClient) error {
 		resp, err := tc.Mutate(ctx, req)
 		if err != nil {
 			return err
 		}
-		ts = resp.CommitTimestampMicros
+		ts, applied = resp.CommitTimestampMicros, resp.Applied
 		return nil
 	})
-	return ts, err
+	return ts, applied, err
 }
 
 // Scan calls fn for each live cell in rows [startRow, endRow) of table, in key

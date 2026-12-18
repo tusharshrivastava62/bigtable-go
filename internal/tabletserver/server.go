@@ -676,14 +676,25 @@ func (r *rpc) Mutate(ctx context.Context, req *pb.MutateRequest) (*pb.MutateResp
 	}
 	// Re-check the lease after taking the tablet: the write is acknowledged only
 	// if the server could still have been serving when it finished.
-	ts, dup, err := st.t.MutateWithID(req.Row, muts, req.RequestId)
+	var ts int64
+	var dup bool
+	applied := true
+	if len(req.Checks) == 0 {
+		ts, dup, err = st.t.MutateWithID(req.Row, muts, req.RequestId)
+	} else {
+		checks := make([]tablet.Check, len(req.Checks))
+		for i, c := range req.Checks {
+			checks[i] = tablet.Check{Family: c.Family, Qualifier: c.Qualifier, Timestamp: c.TimestampMicros}
+		}
+		ts, applied, dup, err = st.t.MutateIf(req.Row, checks, muts, req.RequestId)
+	}
 	if err != nil {
 		return nil, wire.ToStatus(err)
 	}
 	if err := r.s.ok(); err != nil {
 		return nil, wire.ToStatus(err)
 	}
-	return &pb.MutateResponse{CommitTimestampMicros: ts, Duplicate: dup}, nil
+	return &pb.MutateResponse{CommitTimestampMicros: ts, Duplicate: dup, Applied: applied}, nil
 }
 
 const scanBatch = 512

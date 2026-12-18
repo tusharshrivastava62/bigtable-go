@@ -782,6 +782,39 @@ func (t *Tablet) ReadModifyWrite(row string, opts ReadOptions, fn func(current [
 	return ts, err
 }
 
+// MutateIf applies muts only if every check holds, atomically with the read of
+// the checked cells: no other write to the row falls between the check and the
+// mutation (Section 3, single-row transactions). With a request ID a retry of an
+// applied request is recognized and reports applied. It returns the commit
+// timestamp, whether the mutations were applied, and whether this was a retry.
+func (t *Tablet) MutateIf(row string, checks []Check, muts []Mutation, requestID string) (ts int64, applied, duplicate bool, err error) {
+	applied = true
+	opts := ReadOptions{MaxVersions: 1}
+	for _, c := range checks {
+		opts.Columns = append(opts.Columns, ColumnFilter{Family: c.Family, Qualifier: c.Qualifier})
+	}
+	ts, duplicate, err = t.modify(row, &opts, requestID, func(cur []cell.Cell) ([]Mutation, error) {
+		for _, c := range checks {
+			var have int64
+			for _, x := range cur {
+				if x.Key.Family == c.Family && x.Key.Qualifier == c.Qualifier {
+					have = x.Key.Timestamp
+					break
+				}
+			}
+			if have != c.Timestamp {
+				applied = false
+				return nil, nil
+			}
+		}
+		return muts, nil
+	})
+	if err != nil {
+		return 0, false, false, err
+	}
+	return ts, applied, duplicate, nil
+}
+
 // markerFor returns the cell that records an applied mutation: one column of the
 // internal family named by the request ID, holding the commit timestamp.
 func markerFor(row, requestID string, markerTs, commitTs int64) cell.Cell {
