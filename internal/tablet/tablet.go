@@ -724,9 +724,13 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 	// seek instead of decoding every key. Without that a row written often holds
 	// thousands of keys and every read and write of it pays for all of them.
 	var (
-		skipTo     []byte
-		overLimit  int
-		nextSeekAt = 8 // old versions walked before a seek is worth its cost
+		skipTo    []byte
+		overLimit int // keys of the current column past the version limit
+		unwanted  int // keys passed over since the last one the read used
+		// A seek costs more than stepping to the next key, because it positions
+		// every source again. Step a few keys first so a row with one marker or
+		// one extra version is not made slower.
+		nextSeekAt = 8
 	)
 	for it.Seek(lo); it.Valid(); {
 		if skipTo != nil {
@@ -748,7 +752,11 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 			return err
 		}
 		if k.Family == InternalFamily && !opts.internal {
-			skipTo = cell.FamilyEnd(k.Row, k.Family)
+			if unwanted++; unwanted >= nextSeekAt {
+				skipTo, unwanted = cell.FamilyEnd(k.Row, k.Family), 0
+			} else {
+				it.Next()
+			}
 			continue
 		}
 		if !vis.observe(k) {
@@ -756,9 +764,14 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 			continue
 		}
 		if !opts.matchesColumn(k.Family, k.Qualifier) {
-			skipTo = opts.nextWanted(k)
+			if unwanted++; unwanted >= nextSeekAt {
+				skipTo, unwanted = opts.nextWanted(k), 0
+			} else {
+				it.Next()
+			}
 			continue
 		}
+		unwanted = 0
 		if !opts.matchesTime(k.Timestamp) {
 			it.Next()
 			continue

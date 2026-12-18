@@ -1,0 +1,229 @@
+{
+  "date": "2026-12-18",
+  "commit": "8fba0c1",
+  "environment": {
+    "go_version": "go1.24.7",
+    "OS": "linux",
+    "Arch": "amd64",
+    "cpus": 4,
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.30GHz"
+  },
+  "config": {
+    "Dir": "/tmp/bigtable-bench-3400824300",
+    "Servers": 3,
+    "LockNodes": 3,
+    "LockDisk": true,
+    "TabletsPerServer": 0,
+    "Rows": 50000,
+    "ValueSize": 1000,
+    "Clients": 32,
+    "Duration": 10000000000,
+    "NoSync": false,
+    "MemtableBytes": 0,
+    "BlockCacheBytes": 0
+  },
+  "lock_service": "raft-disk",
+  "fsync": true,
+  "paper_section_7": [
+    {
+      "name": "sequential write",
+      "ops": 50000,
+      "errors": 0,
+      "seconds": 2.2984869740000002,
+      "ops_per_sec": 21753.44066143922,
+      "latency_us": {
+        "write": {
+          "count": 50000,
+          "mean_us": 1385.876,
+          "p50_us": 1151,
+          "p95_us": 3179,
+          "p99_us": 5483,
+          "p99_9_us": 8807,
+          "max_us": 13023
+        }
+      }
+    },
+    {
+      "name": "sequential read",
+      "ops": 50000,
+      "errors": 0,
+      "seconds": 2.169990594,
+      "ops_per_sec": 23041.57452951614,
+      "latency_us": {
+        "read": {
+          "count": 50000,
+          "mean_us": 1344.39068,
+          "p50_us": 801,
+          "p95_us": 4219,
+          "p99_us": 5239,
+          "p99_9_us": 7963,
+          "max_us": 11879
+        }
+      }
+    },
+    {
+      "name": "random read",
+      "ops": 228258,
+      "errors": 0,
+      "seconds": 10.00105818,
+      "ops_per_sec": 22823.38487505929,
+      "latency_us": {
+        "read": {
+          "count": 228258,
+          "mean_us": 1400.6817417133243,
+          "p50_us": 872,
+          "p95_us": 4191,
+          "p99_us": 5027,
+          "p99_9_us": 6623,
+          "max_us": 14079
+        }
+      }
+    },
+    {
+      "name": "scan",
+      "ops": 50000,
+      "errors": 0,
+      "seconds": 0.987386929,
+      "ops_per_sec": 50638.709640038185,
+      "latency_us": {
+        "scan": {
+          "count": 32,
+          "mean_us": 906992,
+          "p50_us": 981503,
+          "p95_us": 987135,
+          "p99_us": 987647,
+          "p99_9_us": 987647,
+          "max_us": 987647
+        }
+      }
+    },
+    {
+      "name": "random write",
+      "ops": 177013,
+      "errors": 0,
+      "seconds": 10.000705912,
+      "ops_per_sec": 17700.050532192872,
+      "latency_us": {
+        "write": {
+          "count": 177013,
+          "mean_us": 1806.3767067955462,
+          "p50_us": 1462,
+          "p95_us": 4659,
+          "p99_us": 7271,
+          "p99_9_us": 10767,
+          "max_us": 17807
+        }
+      }
+    }
+  ],
+  "ycsb": [
+    {
+      "name": "YCSB A",
+      "ops": 105670,
+      "errors": 0,
+      "seconds": 10.004502524,
+      "ops_per_sec": 10562.244324143669,
+      "latency_us": {
+        "read": {
+          "count": 53050,
+          "mean_us": 2412.6673515551365,
+          "p50_us": 1648,
+          "p95_us": 6971,
+          "p99_us": 9119,
+          "p99_9_us": 12383,
+          "max_us": 19023
+        },
+        "update": {
+          "count": 52620,
+          "mean_us": 3644.437666286583,
+          "p50_us": 2937,
+          "p95_us": 8407,
+          "p99_us": 10967,
+          "p99_9_us": 15055,
+          "max_us": 21727
+        }
+      }
+    },
+    {
+      "name": "YCSB B",
+      "ops": 167204,
+      "errors": 0,
+      "seconds": 10.003788875,
+      "ops_per_sec": 16714.067248845255,
+      "latency_us": {
+        "read": {
+          "count": 159101,
+          "mean_us": 1876.6021458067517,
+          "p50_us": 1257,
+          "p95_us": 5139,
+          "p99_us": 6383,
+          "p99_9_us": 8215,
+          "max_us": 13639
+        },
+        "update": {
+          "count": 8103,
+          "mean_us": 2592.8099469332346,
+          "p50_us": 1686,
+          "p95_us": 6251,
+          "p99_us": 11247,
+          "p99_9_us": 29263,
+          "max_us": 37599
+        }
+      }
+    },
+    {
+      "name": "YCSB F",
+      "ops": 44643,
+      "errors": 0,
+      "seconds": 10.074677068,
+      "ops_per_sec": 4431.209030193007,
+      "latency_us": {
+        "read": {
+          "count": 22318,
+          "mean_us": 2734.7762344296084,
+          "p50_us": 2008,
+          "p95_us": 7243,
+          "p99_us": 9391,
+          "p99_9_us": 13103,
+          "max_us": 18287
+        },
+        "read-modify-write": {
+          "count": 22325,
+          "mean_us": 11625.495767077267,
+          "p50_us": 6855,
+          "p95_us": 33887,
+          "p99_us": 128447,
+          "p99_9_us": 300031,
+          "max_us": 640511
+        }
+      },
+      "rmw_retries": 12120
+    }
+  ],
+  "recovery": [
+    {
+      "rows": 20000,
+      "tablets_lost": 3,
+      "MemtableBytes": 268435456,
+      "records_replayed": 6666,
+      "used_sorted_logs": true,
+      "detected_ms": 2805.549,
+      "sort_ms": 32.487,
+      "longest_assign_ms": 27.057,
+      "longest_replay_ms": 25.724,
+      "all_readable_ms": 2949.237
+    },
+    {
+      "rows": 80000,
+      "tablets_lost": 3,
+      "MemtableBytes": 268435456,
+      "records_replayed": 40001,
+      "used_sorted_logs": true,
+      "detected_ms": 2422.543,
+      "sort_ms": 188.588,
+      "longest_assign_ms": 82.096,
+      "longest_replay_ms": 80.559,
+      "all_readable_ms": 2935.069
+    }
+  ]
+}
