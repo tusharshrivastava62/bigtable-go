@@ -373,3 +373,55 @@ func TestSeekNeverReturnsAKeyBelowItsTargetWhileRowsAreInserted(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+// An iterator that seeks within its current row must keep the row as it first
+// saw it, even if the row is rewritten in between.
+func TestSeekWithinARowKeepsTheRowSnapshot(t *testing.T) {
+	m := New()
+	put := func(col, val string, ts int64) {
+		k := cell.Key{Row: "r", Family: "f", Qualifier: col, Timestamp: ts, Kind: cell.KindPut}
+		if err := m.Apply("r", []cell.Cell{{Key: k, Value: []byte(val)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", "old-a", 1)
+	put("b", "old-b", 1)
+	it := m.NewIterator()
+	it.Seek(nil)
+	if string(it.Value()) != "old-a" {
+		t.Fatalf("first value %q", it.Value())
+	}
+	put("b", "new-b", 2) // the row is rewritten while the read is under way
+	it.Seek(cell.ColumnPrefix("r", "f", "b"))
+	if !it.Valid() || string(it.Value()) != "old-b" {
+		t.Errorf("after a seek inside the row the iterator returned %q, want the snapshot's old-b", it.Value())
+	}
+	// A seek past the end of the row moves on to the next row.
+	m2 := New()
+	m2.Apply("r", []cell.Cell{{Key: cell.Key{Row: "r", Family: "f", Qualifier: "a", Timestamp: 1, Kind: cell.KindPut}, Value: []byte("1")}})
+	m2.Apply("s", []cell.Cell{{Key: cell.Key{Row: "s", Family: "f", Qualifier: "a", Timestamp: 1, Kind: cell.KindPut}, Value: []byte("2")}})
+	it = m2.NewIterator()
+	it.Seek(nil)
+	it.Seek(cell.RowEnd("r"))
+	if !it.Valid() || string(it.Value()) != "2" {
+		t.Errorf("seek past the row: valid=%v", it.Valid())
+	}
+}
+
+// A row that did not exist when the iterator first looked for it stays absent
+// for that iterator, so a read that started before the row's first write never
+// returns part of it.
+func TestSeekKeepsAbsentRowAbsent(t *testing.T) {
+	m := New()
+	m.Apply("z", []cell.Cell{{Key: cell.Key{Row: "z", Family: "f", Qualifier: "a", Timestamp: 1, Kind: cell.KindPut}, Value: []byte("z")}})
+	it := m.NewIterator()
+	it.Seek(cell.RowPrefix("hot"))
+	if !it.Valid() || string(it.Value()) != "z" {
+		t.Fatalf("first look should land on the next row")
+	}
+	m.Apply("hot", []cell.Cell{{Key: cell.Key{Row: "hot", Family: "f", Qualifier: "b", Timestamp: 2, Kind: cell.KindPut}, Value: []byte("late")}})
+	it.Seek(cell.ColumnPrefix("hot", "f", "b"))
+	if !it.Valid() || string(it.Value()) != "z" {
+		t.Errorf("a row written after the first look appeared: valid=%v", it.Valid())
+	}
+}

@@ -221,6 +221,33 @@ func RowEnd(row string) []byte {
 	return p
 }
 
+// FamilyPrefix returns the encoded prefix shared by every key of a family in a
+// row, including its family deletion entries.
+func FamilyPrefix(row, family string) []byte {
+	return appendField(appendField(nil, row), family)
+}
+
+// FamilyEnd returns the smallest encoded key greater than every key of the
+// family in the row.
+func FamilyEnd(row, family string) []byte {
+	p := FamilyPrefix(row, family)
+	p[len(p)-1] = termByte + 1
+	return p
+}
+
+// ColumnPrefix returns the encoded prefix shared by every version of a column.
+func ColumnPrefix(row, family, qualifier string) []byte {
+	return appendField(FamilyPrefix(row, family), qualifier)
+}
+
+// ColumnEnd returns the smallest encoded key greater than every key of the
+// column.
+func ColumnEnd(row, family, qualifier string) []byte {
+	p := ColumnPrefix(row, family, qualifier)
+	p[len(p)-1] = termByte + 1
+	return p
+}
+
 // SplitRow splits an encoded key into its encoded row prefix and the rest.
 // It reports false if b does not begin with a complete encoded row.
 func SplitRow(b []byte) (rowEnc, rest []byte, ok bool) {

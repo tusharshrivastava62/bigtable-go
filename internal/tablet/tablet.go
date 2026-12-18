@@ -593,6 +593,42 @@ func (o ReadOptions) matchesColumn(family, qualifier string) bool {
 	return false
 }
 
+// nextWanted returns the key to seek to after k, a key in a column the read did
+// not ask for: the start of the next wanted column or family in k's row, or the
+// start of the next row if there is none. Positions are family then qualifier.
+// A column in a new family is reached through the start of the family, so the
+// family's deletion entries are seen on the way.
+func (o ReadOptions) nextWanted(k cell.Key) []byte {
+	var bestFam, bestQual string
+	found, sameFam := false, false
+	for _, c := range o.Columns {
+		var fam, qual string
+		switch {
+		case c.Family < k.Family:
+			continue
+		case c.Family == k.Family:
+			if c.AnyQualifier || c.Qualifier <= k.Qualifier {
+				continue
+			}
+			fam, qual = c.Family, c.Qualifier
+		default:
+			fam, qual = c.Family, ""
+		}
+		if !found || fam < bestFam || (fam == bestFam && qual < bestQual) {
+			bestFam, bestQual, found = fam, qual, true
+			sameFam = fam == k.Family
+		}
+	}
+	switch {
+	case !found:
+		return cell.RowEnd(k.Row)
+	case sameFam:
+		return cell.ColumnPrefix(k.Row, bestFam, bestQual)
+	default:
+		return cell.FamilyPrefix(k.Row, bestFam)
+	}
+}
+
 func (o ReadOptions) matchesTime(ts int64) bool {
 	return ts >= o.Start && (o.End == 0 || ts < o.End)
 }
@@ -683,7 +719,22 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 		colCount                int
 		rowsStarted             int64
 	)
-	for it.Seek(lo); it.Valid(); it.Next() {
+	// A read that cannot use most of what a row holds (the records of applied
+	// requests, old versions, columns it did not ask for) moves past them with a
+	// seek instead of decoding every key. Without that a row written often holds
+	// thousands of keys and every read and write of it pays for all of them.
+	var (
+		skipTo     []byte
+		overLimit  int
+		nextSeekAt = 8 // old versions walked before a seek is worth its cost
+	)
+	for it.Seek(lo); it.Valid(); {
+		if skipTo != nil {
+			target := skipTo
+			skipTo = nil
+			it.Seek(target)
+			continue
+		}
 		key := it.Key()
 		if hi != nil && bytes.Compare(key, hi) >= 0 {
 			break
@@ -696,13 +747,20 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 		if err != nil {
 			return err
 		}
-		if !vis.observe(k) {
-			continue
-		}
 		if k.Family == InternalFamily && !opts.internal {
+			skipTo = cell.FamilyEnd(k.Row, k.Family)
 			continue
 		}
-		if !opts.matchesColumn(k.Family, k.Qualifier) || !opts.matchesTime(k.Timestamp) {
+		if !vis.observe(k) {
+			it.Next()
+			continue
+		}
+		if !opts.matchesColumn(k.Family, k.Qualifier) {
+			skipTo = opts.nextWanted(k)
+			continue
+		}
+		if !opts.matchesTime(k.Timestamp) {
+			it.Next()
 			continue
 		}
 		if !haveRow || k.Row != curRow {
@@ -714,15 +772,21 @@ func (t *Tablet) scanKeys(lo, hi []byte, pointRow *string, opts ReadOptions, row
 		}
 		if !haveCol || k.Family != curFam || k.Qualifier != curQual {
 			curFam, curQual, haveCol = k.Family, k.Qualifier, true
-			colCount = 0
+			colCount, overLimit = 0, 0
 		}
 		if colCount >= maxV {
+			if overLimit++; overLimit >= nextSeekAt {
+				skipTo = cell.ColumnEnd(k.Row, k.Family, k.Qualifier)
+			} else {
+				it.Next()
+			}
 			continue
 		}
 		colCount++
 		if !fn(cell.Cell{Key: k, Value: append([]byte(nil), it.Value()...)}) {
 			return nil
 		}
+		it.Next()
 	}
 	return it.Err()
 }

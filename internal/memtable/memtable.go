@@ -242,6 +242,16 @@ type Iterator struct {
 	n       *node
 	entries []entry
 	i       int
+
+	// The row the iterator last looked up or moved into, as it was then. A seek
+	// that lands in the same row again is answered from this, not from the
+	// memtable as it is now: a read that seeks past data it does not need must
+	// not meet a later write of the row (Section 3: a read of a row is atomic). A
+	// row that did not exist at the first look stays absent.
+	pinRow     []byte
+	pinNode    *node
+	pinEntries []entry
+	pinAbsent  bool
 }
 
 var _ cell.Iterator = (*Iterator)(nil)
@@ -249,7 +259,8 @@ var _ cell.Iterator = (*Iterator)(nil)
 // NewIterator returns an iterator; call Seek before use.
 func (m *Memtable) NewIterator() *Iterator { return &Iterator{m: m} }
 
-func (it *Iterator) loadRow(n *node, i int) {
+// position puts the iterator on entry i of row n.
+func (it *Iterator) position(n *node, i int) {
 	it.n = n
 	if n == nil {
 		it.entries, it.i = nil, 0
@@ -258,9 +269,39 @@ func (it *Iterator) loadRow(n *node, i int) {
 	it.entries, it.i = n.data.Load().entries, i
 }
 
+// enter moves to the start of row n and remembers the row as it is now.
+func (it *Iterator) enter(n *node) {
+	it.position(n, 0)
+	if n != nil {
+		it.pinRow, it.pinNode, it.pinEntries, it.pinAbsent = n.rowEnc, n, it.entries, false
+	}
+}
+
+// afterRow returns the smallest encoded key greater than every key of the row.
+func afterRow(rowEnc []byte) []byte {
+	end := append([]byte(nil), rowEnc...)
+	end[len(end)-1]++
+	return end
+}
+
 func (it *Iterator) Seek(key []byte) {
 	if key == nil {
-		it.loadRow(it.m.head.next[0].Load(), 0)
+		it.enter(it.m.head.next[0].Load())
+		return
+	}
+	rowEnc, _, ok := cell.SplitRow(key)
+	if ok && it.pinRow != nil && bytes.Equal(rowEnc, it.pinRow) {
+		if it.pinAbsent {
+			n, _ := it.m.findGE(afterRow(rowEnc), nil)
+			it.position(n, 0)
+			return
+		}
+		es := it.pinEntries
+		if i := sort.Search(len(es), func(i int) bool { return bytes.Compare(es[i].key, key) >= 0 }); i < len(es) {
+			it.n, it.entries, it.i = it.pinNode, es, i
+			return
+		}
+		it.position(it.pinNode.next[0].Load(), 0)
 		return
 	}
 	n, prev := it.m.findGE(key, nil)
@@ -268,12 +309,19 @@ func (it *Iterator) Seek(key []byte) {
 	// which case the answer is in that row.
 	if prev != it.m.head && bytes.HasPrefix(key, prev.rowEnc) {
 		es := prev.data.Load().entries
+		it.pinRow, it.pinNode, it.pinEntries, it.pinAbsent = prev.rowEnc, prev, es, false
 		if i := sort.Search(len(es), func(i int) bool { return bytes.Compare(es[i].key, key) >= 0 }); i < len(es) {
 			it.n, it.entries, it.i = prev, es, i
 			return
 		}
+		it.position(n, 0)
+		return
 	}
-	it.loadRow(n, 0)
+	it.enter(n)
+	if ok && (n == nil || !bytes.Equal(n.rowEnc, rowEnc)) {
+		// The row the key names does not exist yet.
+		it.pinRow, it.pinNode, it.pinEntries, it.pinAbsent = rowEnc, nil, nil, true
+	}
 }
 
 func (it *Iterator) Next() {
@@ -282,7 +330,7 @@ func (it *Iterator) Next() {
 	}
 	it.i++
 	if it.i >= len(it.entries) {
-		it.loadRow(it.n.next[0].Load(), 0)
+		it.enter(it.n.next[0].Load())
 	}
 }
 
