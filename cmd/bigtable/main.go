@@ -7,6 +7,15 @@
 //	bigtable master -lock 127.0.0.1:7000 -data /var/bigtable
 //	bigtable tabletserver -lock 127.0.0.1:7000 -data /var/bigtable
 //
+// "bigtable local -data DIR" starts all of them in one process, and the commands
+// create-table, set, get, scan, incr and delete use a running cluster through the
+// client library:
+//
+//	bigtable local -data /tmp/bt                      # prints ready local <lock address>
+//	bigtable create-table -lock ADDR -table users -family info:3
+//	bigtable set -lock ADDR -table users -row alice -col info:email -value a@example.com
+//	bigtable get -lock ADDR -table users -row alice
+//
 // Each prints "ready <role> <address>" once it is serving. SIGTERM and SIGINT stop
 // it cleanly; SIGKILL stops it the way a crash does.
 package main
@@ -46,6 +55,20 @@ func main() {
 		err = runMaster(ctx, os.Args[2:])
 	case "tabletserver":
 		err = runTabletServer(ctx, os.Args[2:])
+	case "local":
+		err = runLocal(ctx, os.Args[2:])
+	case "create-table":
+		err = runCreateTable(ctx, os.Args[2:])
+	case "set":
+		err = runSet(ctx, os.Args[2:])
+	case "get":
+		err = runGet(ctx, os.Args[2:])
+	case "scan":
+		err = runScan(ctx, os.Args[2:])
+	case "incr":
+		err = runIncr(ctx, os.Args[2:])
+	case "delete":
+		err = runDelete(ctx, os.Args[2:])
 	default:
 		usage()
 	}
@@ -56,7 +79,10 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: bigtable lockservice|master|tabletserver [flags]")
+	fmt.Fprintln(os.Stderr, `usage: bigtable <command> [flags]
+
+servers:  lockservice, master, tabletserver, local (all of them in one process)
+clients:  create-table, set, get, scan, incr, delete   (all take -lock)`)
 	os.Exit(2)
 }
 
