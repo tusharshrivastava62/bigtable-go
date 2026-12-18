@@ -26,7 +26,7 @@ import (
 // contiguous, and reads them with an index lookup and a sequential read.
 
 // RecoveryEvent records how one tablet was brought back from another server's
-// log, with where the time went. Stage 7 reports these.
+// log, with where the time went. The benchmarks report these.
 type RecoveryEvent struct {
 	Table, Start, End string
 	// DeadServer is the ID of the server whose log was read.

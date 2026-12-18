@@ -103,8 +103,8 @@ unknown.
 
 `SortSegment` is the recovery step from the same section. It orders a segment by
 (table, row, sequence number), so a recovering server finds its tablet's
-mutations contiguous instead of scanning every other tablet's records. Stage 4
-wires it into tablet recovery.
+mutations contiguous instead of scanning every other tablet's records (see
+Recovery).
 
 ## Tablet (`internal/tablet`, Section 5)
 
@@ -163,11 +163,11 @@ this. It is recorded in a test so the behavior is deliberate.
 
 **Pluggable policy.** What to compact and when is a `Policy` interface. The
 default `PaperPolicy` follows Section 5.4: minor compaction when the memtable
-fills, merging when SSTables accumulate, major on an interval. Stage 6 plugs in
-other policies to compare write and read amplification.
+fills, merging when SSTables accumulate, major on an interval. Other policies
+plug in behind the same interface (see Enhancements).
 
 **Manifest.** The SSTable list and redo point are saved to a checksummed file,
-replaced atomically. The METADATA table holds the same information in Stage 3,
+replaced atomically. The METADATA table holds the same information in a cluster,
 behind the same `ManifestStore` interface.
 
 **Increment and read-modify-write.** An increment reads the committed value
@@ -177,8 +177,7 @@ under the same lock. Both rest on single-row atomicity, which is all Bigtable
 promises.
 
 **Limits.** A column delete removes every version up to a timestamp; a delete of
-a time range with a lower bound is not supported. Recovery replays the whole
-log for each tablet, which Stage 4 replaces with the sorted-segment path.
+a time range with a lower bound is not supported.
 
 ## Lock service (`internal/lockservice`, Section 4, the Chubby divergence)
 
@@ -194,7 +193,7 @@ separate five-replica Paxos service. It was chosen over `etcd/raft` because the
 latter is only the consensus core, so transport, log storage and snapshots would
 be written by hand, and because hashicorp ships an in-memory transport that
 makes partition tests straightforward. `LocalStore` applies the same commands
-without replication, as the baseline for Stage 6.
+without replication, as the baseline for the comparison under Enhancements.
 
 **A deterministic state machine.** Applying the same log in the same order gives
 the same state on every replica, and the machine never reads a clock. Every
@@ -239,19 +238,12 @@ without it.
 that falls behind has its channel closed rather than slowing the state machine,
 and `ClusterClient` reconnects across leader changes and sends an `EventResync`.
 Events in the gap are not replayed, so a consumer reacts to a resync by reading
-the state again. The master will list the servers directory on a resync.
+the state again. The master lists the servers directory on a resync.
 
 **Ambiguous retries.** A command that fails with a leadership error may have
 committed. The operations tolerate a retry: `TryLock` and `KeepAlive` are
 idempotent, `Put` can be conditional on a version, and a repeated `OpenSession`
 only leaves a session that expires by itself.
-
-**What it costs.** A first measurement, with in-memory transport and storage so
-it isolates consensus from disk and network: a Put takes about 58 µs replicated
-against 0.4 µs unreplicated, a read confirmed with a quorum about 20 µs against
-0.15 µs, and a keep-alive about 54 µs, because each renewal is a log entry. This
-is the metadata write cost that the divergence adds. Stage 6 measures it with
-real storage and network.
 
 **Limits.** Each keep-alive goes through the log, which is fine for tens of
 servers and is the first thing to change at scale. Watches are served by the
@@ -286,12 +278,10 @@ lookup continues there.
 **The root's location comes from the lock service only.** The root tablet's own
 descriptor row also has a server column, but it is ignored. Updating that row
 means finding the root tablet, so if it were trusted, a stale value could never
-be corrected: the lookup would keep chasing it. This was found by a test that
-moves the root tablet.
+be corrected: the lookup would keep chasing it.
 
 **Where manifests live.** A tablet's SSTable list and redo point are stored in its
-METADATA row, as in the paper, behind the `ManifestStore` interface Stage 2
-introduced. The root tablet's own manifest cannot be stored in itself, so it is a
+METADATA row, as in the paper, behind the `ManifestStore` interface. The root tablet's own manifest cannot be stored in itself, so it is a
 file in the shared file system. This is the one tablet that does not follow the
 paper.
 
@@ -326,31 +316,27 @@ server does not serve that tablet) is always retried after relocating. A failure
 that leaves it unknown whether the request ran (the connection dropped, the
 attempt timed out) is retried only when repeating is harmless. Counter increments
 are the exception: they are reported as `ErrMaybeApplied` rather than risk being
-applied twice. Stage 5 adds request IDs so even those can be retried safely.
+applied twice. Request IDs (see Breaking it) remove that exception.
 
 **Scans.** A scan streams rows from one tablet at a time and moves to the next
 tablet at its boundary. Rows are delivered whole. If a server fails partway, the
 scan resumes after the last row it delivered completely, so no row arrives twice
 or in two pieces.
 
-**Static assignment.** Until the master exists, `cluster` bootstraps METADATA,
-creates tables and places tablets. It follows the same sequence the master will:
-write a tablet's description to METADATA, ask a server to load it, then record
-the server. The root tablet's rows are written straight to its server, because
-nothing can locate the root until its location is published.
-
-**Limits.** A tablet moved after a server crash is not recovered from the dead
-server's commit log; that is Stage 4. Tablets are assigned by the harness, not
-detected and reassigned. Tablet splits are Stage 3c. Table schemas are read from
-the lock service once and cached.
+**Bootstrap.** `cluster` creates METADATA, tables and tablet placement for tests and the
+local command. It follows the master's sequence: write a tablet's description to
+METADATA, ask a server to load it, then record the server. The root tablet's rows
+are written straight to its server, because nothing can locate the root until its
+location is published. Table schemas are read from the lock service once and
+cached.
 
 ## Master, recovery and splits (`internal/master`, `tablet`, `tabletserver`; Sections 5.2, 5.3, 6)
 
 **A redo point for every commit log.** A commit log sequence number belongs to the
-log it came from. The first version of the manifest held a single number, so a
-tablet that moved from server A to B skipped the records in B's own log that were
-numbered at or below A's. If B crashed before its first flush, acknowledged writes
-were lost. The manifest now lists every log that may hold unflushed data for the
+log it came from, so a single redo number per tablet is wrong: a tablet that moved
+from server A to B would skip the records in B's own log numbered at or below A's,
+and if B crashed before its first flush, acknowledged writes would be lost. The
+manifest therefore lists every log that may hold unflushed data for the
 tablet, each with its own redo point, as the paper's METADATA rows do. Opening a
 tablet replays all of them, other servers' logs first, and records this server's
 log in the manifest before serving, so that if this server dies the next owner
@@ -427,11 +413,8 @@ the idlest through the graceful unassign path, only when there is nothing
 unassigned. It is deliberately simple; the paper does not describe its algorithm
 either.
 
-**Limits.** Recovery from a dead server replays that server's whole commit log,
-filtered to the tablet, one tablet at a time. Stage 4 replaces it with the sorted,
-segmented path of Section 6. Commit logs are never deleted. A manifest's list of
-logs only grows. METADATA tablets other than the root are assigned and recovered
-but not split. A split briefly blocks writes to the tablet.
+**Limits.** METADATA tablets other than the root are assigned and recovered but not
+split. A split briefly blocks writes to the tablet.
 
 ## Recovery (`commitlog`, `master`, `cmd/bigtable`; Section 6)
 
@@ -462,8 +445,8 @@ flushed everything, so nothing is sorted and no recovery is recorded.
 **Where the time goes.** The master keeps a record of every recovery: when it
 noticed the server was gone, how long the sort took, how long the tablet took to
 open and how much of that was replay, and how many records it replayed. The
-tablet reports how it came up in its assignment reply. Stage 7's recovery
-breakdown comes from these.
+tablet reports how it came up in its assignment reply. The recovery
+table under Benchmarks comes from these.
 
 **Retention.** A record is needed until every tablet whose manifest lists its log has
 flushed past it, so the lowest redo point among those tablets says how much of a
@@ -596,7 +579,7 @@ interface: `SizeTieredPolicy`, which merges runs of neighbouring SSTables whose
 sizes are within a ratio of each other, and `FlushOnlyPolicy`, which never
 merges and serves as the bound. To allow a merge of SSTables that are not the
 newest, `MergingCompaction` now leaves the memtable out when its run does not
-start at the newest SSTable (it used to refuse). Reads and deletions behave the
+start at the newest SSTable (it refused before). Reads and deletions behave the
 same (`TestPoliciesPreserveWhatWasWritten` runs a model of 4,000 writes,
 overwrites and row deletes under each).
 

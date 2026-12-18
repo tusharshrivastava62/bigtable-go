@@ -3,9 +3,8 @@
 // use it. Every component talks to the others the way it would across machines,
 // over gRPC and through the lock service.
 //
-// Until the master exists (Stage 3c), a StaticAssigner stands in for it: it
-// bootstraps METADATA, creates tables and places tablets. It follows the
-// sequence the master follows: write a tablet's description to METADATA, ask a
+// A StaticAssigner bootstraps METADATA, creates tables and places tablets for
+// tests and the local command. It follows the sequence the master follows: write a tablet's description to METADATA, ask a
 // server to load it, then record the server in METADATA.
 package cluster
 
