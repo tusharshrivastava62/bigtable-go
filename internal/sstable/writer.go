@@ -171,6 +171,10 @@ func (w *Writer) flushBlock() error {
 	if len(w.block) == 0 {
 		return nil
 	}
+	// TODO(Section 6, Compression): compress each block on its own here, with a
+	// per-locality-group choice of scheme, so a read decompresses only the block
+	// it needs. The block's checksum would cover the compressed bytes, and the
+	// index entry would record the scheme. Blocks are written uncompressed.
 	off, n, err := w.writeBlock(w.block)
 	if err != nil {
 		return err

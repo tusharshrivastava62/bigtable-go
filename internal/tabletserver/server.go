@@ -209,6 +209,11 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
+	// TODO(Section 4, access control): connections are unauthenticated and
+	// unencrypted, here and in every grpc.NewClient call in the repository. Server
+	// credentials (grpc.Creds) go on this line and client credentials in the dial
+	// options of client.Options; the paper keeps access control lists in Chubby
+	// files, which would be files in the lock service. There is no authorization.
 	s.grpc = grpc.NewServer()
 	pb.RegisterTabletServerServer(s.grpc, &rpc{s: s})
 	s.serving.Store(true)
